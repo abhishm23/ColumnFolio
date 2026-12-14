@@ -1,0 +1,6 @@
+{
+  "name": "ColumnFolio",
+  "short_name": "ColumnFolio",
+  "description": "Open-source, 100% browser-local columnar dataset workbench, deterministic profiler, and offline interactive dashboard studio.",
+  "requestFramePermissions": []
+}

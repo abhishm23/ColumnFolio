@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en" data-theme="dark" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#121110" />
+    <title>ColumnFolio — Open-Source Browser-Local Columnar Dataset Workbench</title>
+    <meta
+      name="description"
+      content="Open-source (MIT) educational and research workbench for 100% browser-local columnar dataset profiling, deterministic accounting & operations math, 3D spatial topology, and offline interactive dashboard packs — zero backend, zero uploads, zero AI."
+    />
+    <link rel="canonical" href="https://columnfolio.pages.dev/" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="ColumnFolio" />
+    <meta property="og:url" content="https://columnfolio.pages.dev/" />
+    <meta property="og:title" content="ColumnFolio — Open-Source Browser-Local Columnar Dataset Workbench" />
+    <meta
+      property="og:description"
+      content="Deterministic browser-local CSV, TSV, JSON & macro-free .xlsx analytics with WebAssembly columnar math, Web Workers, 3D topology & offline HTML packs — zero backend, zero AI."
+    />
+    <meta property="og:image" content="/og-image.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="ColumnFolio — Open-Source Browser-Local Columnar Dataset Workbench" />
+    <meta
+      name="twitter:description"
+      content="100% browser-local columnar dataset workbench with WebAssembly profiling, 3D spatial topology & offline HTML exports."
+    />
+    <meta name="twitter:image" content="/og-image.png" />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('columnfolio_theme');
+          if (!t) {
+            var w = localStorage.getItem('columnfolio_workspace_v1');
+            if (w) {
+              var parsed = JSON.parse(w);
+              if (parsed && parsed.theme === 'light') t = 'light';
+            }
+          }
+          var mode = t === 'light' ? 'light' : 'dark';
+          document.documentElement.dataset.theme = mode;
+          document.documentElement.classList.toggle('dark', mode === 'dark');
+        } catch (e) {}
+      })();
+    </script>
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "ColumnFolio",
+        "applicationCategory": "BusinessApplication",
+        "operatingSystem": "Web",
+        "url": "https://columnfolio.pages.dev",
+        "isAccessibleForFree": true,
+        "license": "https://opensource.org/licenses/MIT",
+        "codeRepository": "https://github.com/abhishm23/ColumnFolio",
+        "description": "Open-source (MIT) 100% browser-local columnar dataset workbench, deterministic profiler, and offline dashboard exporter.",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "INR"
+        }
+      }
+    </script>
+  </head>
+  <body class="antialiased">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,24 @@
+[package]
+name = "columnfolio-core"
+version = "1.0.0"
+edition = "2021"
+description = "Deterministic multi-threaded & WebAssembly columnar CSV profiler and business variance engine for ColumnFolio"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rayon = { version = "1.10", optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
+
+[features]
+default = ["parallel"]
+parallel = ["dep:rayon"]
+wasm = ["dep:wasm-bindgen"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
