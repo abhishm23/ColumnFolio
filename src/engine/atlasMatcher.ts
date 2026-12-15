@@ -15,6 +15,8 @@ interface RuleSignal {
   role: string;
   patterns: RegExp[];
   requiredCode?: ColumnProfile['storageCode'][];
+  excludeStock?: boolean;
+  required?: boolean;
   weight: number;
 }
 
@@ -48,9 +50,9 @@ const PROBLEM_RULES: ProblemRuleDefinition[] = [
     signals: [
       { role: 'period', patterns: [/period|month|quarter|sale_date|date/], weight: 18 },
       { role: 'item', patterns: [/item|sku|product|category|segment/], weight: 20 },
-      { role: 'qty', patterns: [/qty|quantity|units|volume/], requiredCode: ['Q', 'N'], weight: 24 },
-      { role: 'price_or_rev', patterns: [/unit_price|price|net_sales|revenue|gross_sales/], requiredCode: ['M'], weight: 22 },
-      { role: 'cost', patterns: [/unit_cost|cogs|cost|std_cost|input_cost/], requiredCode: ['M'], weight: 26 },
+      { role: 'qty', patterns: [/qty|quantity|units|volume/], requiredCode: ['Q', 'N'], excludeStock: true, weight: 24 },
+      { role: 'price_or_rev', patterns: [/unit_price|selling_price|price|net_sales|revenue|gross_sales/], requiredCode: ['M'], required: true, weight: 22 },
+      { role: 'cost', patterns: [/unit_cost|cogs|cost|std_cost|input_cost/], requiredCode: ['M'], required: true, weight: 26 },
     ],
   },
   {
@@ -320,6 +322,7 @@ export function matchBusinessProblems(profile: DatasetProfile): {
   for (const rule of PROBLEM_RULES) {
     let earnedWeight = 0;
     let totalWeight = 0;
+    let missingRequired = false;
     const matchedColumns: Record<string, string> = {};
 
     for (const sig of rule.signals) {
@@ -327,9 +330,11 @@ export function matchBusinessProblems(profile: DatasetProfile): {
       let bestCol: ColumnProfile | null = null;
 
       for (const col of profile.columns) {
+        if (col.validCount === 0) continue;
         const codeOk =
           !sig.requiredCode || sig.requiredCode.includes(col.storageCode);
         if (!codeOk) continue;
+        if (sig.excludeStock && col.isCumulativeOrStock) continue;
 
         if (sig.patterns.some((rx) => rx.test(col.normalizedName))) {
           bestCol = col;
@@ -340,11 +345,13 @@ export function matchBusinessProblems(profile: DatasetProfile): {
       if (bestCol) {
         earnedWeight += sig.weight;
         matchedColumns[sig.role] = bestCol.name;
+      } else if (sig.required) {
+        missingRequired = true;
       }
     }
 
     const score = totalWeight > 0 ? Math.round((earnedWeight / totalWeight) * 100) : 0;
-    if (score >= 42) {
+    if (!missingRequired && score >= 42) {
       scored.push({
         problemCode: rule.problemCode,
         atlasCode: rule.atlasCode,

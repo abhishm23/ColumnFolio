@@ -41,6 +41,7 @@ export interface SavedCustomDatasetMeta {
   columnCount: number;
   byteSize: number;
   savedAtIso: string;
+  isTruncatedPreview?: boolean;
 }
 
 export interface SavedCustomDatasetSnapshot {
@@ -52,6 +53,8 @@ export interface SavedCustomDatasetSnapshot {
   byteSize: number;
   savedAtIso: string;
   truncated?: boolean;
+  originalRowCount?: number;
+  isTruncatedPreview?: boolean;
 }
 
 export interface ColumnFolioWorkspaceState {
@@ -92,6 +95,7 @@ const VALID_FORMATS = new Set<ParsedDataset["sourceFormat"]>([
 ]);
 
 const MAX_SNAPSHOT_ROWS = 2500;
+const MAX_SNAPSHOT_COLS = 1024;
 const MAX_SNAPSHOT_CELLS = 40000;
 const MAX_CUSTOM_DATASETS = 8;
 
@@ -205,6 +209,7 @@ export function sanitizeWorkspacePayload(raw: unknown): ColumnFolioWorkspaceStat
           columnCount: Math.max(0, Number(rec.columnCount) || 0),
           byteSize: Math.max(0, Number(rec.byteSize) || 0),
           savedAtIso: clampStr(rec.savedAtIso, def.updatedAtIso, 40),
+          isTruncatedPreview: safeBool(rec.isTruncatedPreview, false),
         };
       })
     : [];
@@ -218,17 +223,31 @@ export function sanitizeWorkspacePayload(raw: unknown): ColumnFolioWorkspaceStat
         .map((s, idx) => {
           const rec = s as Record<string, unknown>;
           const headers = Array.isArray(rec.headers)
-            ? rec.headers.slice(0, 80).map((h) => clampStr(h, "column", 120))
+            ? rec.headers.slice(0, MAX_SNAPSHOT_COLS).map((h) => clampStr(h, "column", 120))
             : [];
-          const rawRows = Array.isArray(rec.rows) ? rec.rows.slice(0, MAX_SNAPSHOT_ROWS) : [];
+          const colLimit = headers.length || MAX_SNAPSHOT_COLS;
+          const rowCap = Math.min(
+            MAX_SNAPSHOT_ROWS,
+            Math.max(1, Math.floor(MAX_SNAPSHOT_CELLS / Math.max(1, colLimit))),
+          );
+          const rawRows = Array.isArray(rec.rows) ? rec.rows.slice(0, rowCap) : [];
           const rows = rawRows.map((row) =>
             Array.isArray(row)
-              ? row.slice(0, headers.length || 80).map((c) => clampStr(c, "", 240))
+              ? row.slice(0, colLimit).map((c) => clampStr(c, "", 2048))
               : [],
           );
+          const wasTruncated =
+            safeBool(rec.truncated, false) ||
+            (Array.isArray(rec.rows) && rec.rows.length > rowCap);
           const fmt = VALID_FORMATS.has(rec.sourceFormat as ParsedDataset["sourceFormat"])
             ? (rec.sourceFormat as ParsedDataset["sourceFormat"])
             : "CSV";
+          const originalRowCount = Math.max(
+            rows.length,
+            Number(rec.originalRowCount) || rows.length,
+          );
+          const isTruncatedPreview =
+            safeBool(rec.isTruncatedPreview, false) || wasTruncated || originalRowCount > rows.length;
           return {
             id: clampStr(rec.id, `custom-${idx + 1}`, 80),
             name: clampStr(rec.name, `Saved Dataset ${idx + 1}`, 140),
@@ -237,7 +256,9 @@ export function sanitizeWorkspacePayload(raw: unknown): ColumnFolioWorkspaceStat
             rows,
             byteSize: Math.max(0, Number(rec.byteSize) || 0),
             savedAtIso: clampStr(rec.savedAtIso, def.updatedAtIso, 40),
-            truncated: safeBool(rec.truncated, false),
+            truncated: wasTruncated,
+            originalRowCount,
+            isTruncatedPreview,
           };
         })
         .filter((s) => s.headers.length > 0 && s.rows.length > 0)
@@ -262,6 +283,10 @@ export function sanitizeWorkspacePayload(raw: unknown): ColumnFolioWorkspaceStat
 export function restoreCustomDatasetFromSnapshot(
   snapshot: SavedCustomDatasetSnapshot,
 ): ParsedDataset {
+  const originalRowCount = snapshot.originalRowCount ?? snapshot.rows.length;
+  const isTruncatedPreview = Boolean(
+    snapshot.isTruncatedPreview || snapshot.truncated || originalRowCount > snapshot.rows.length,
+  );
   return {
     id: snapshot.id,
     name: snapshot.name,
@@ -271,6 +296,8 @@ export function restoreCustomDatasetFromSnapshot(
     numericColumnsCache: new Map(),
     parseTimeMs: 0.5,
     byteSize: snapshot.byteSize,
+    originalRowCount,
+    isTruncatedPreview,
   };
 }
 
@@ -339,22 +366,28 @@ export function writeWorkspaceState(next: ColumnFolioWorkspaceState): void {
     try {
       window.localStorage.setItem(WORKSPACE_STORAGE_KEY, serialized);
     } catch {
-      // Retry without custom row snapshots if browser storage quota is exceeded
+      // Fall back to metadata + cockpit preferences (dropping heavy row snapshots) if storage quota is exceeded
+      const withoutSnapshots: ColumnFolioWorkspaceState = {
+        ...stamped,
+        customDatasetSnapshots: [],
+      };
       try {
-        const trimmed: ColumnFolioWorkspaceState = {
-          ...stamped,
-          customDatasetSnapshots: stamped.customDatasetSnapshots.slice(0, 1).map((s) => ({
-            ...s,
-            rows: s.rows.slice(0, 250),
-            truncated: true,
-          })),
-        };
-        const trimmedJson = JSON.stringify(trimmed);
-        cachedRawString = trimmedJson;
-        cachedClientSnapshot = trimmed;
-        window.localStorage.setItem(WORKSPACE_STORAGE_KEY, trimmedJson);
+        const noSnapJson = JSON.stringify(withoutSnapshots);
+        window.localStorage.setItem(WORKSPACE_STORAGE_KEY, noSnapJson);
+        cachedRawString = noSnapJson;
       } catch {
-        // Ignore browser storage quota/private-mode errors cleanly
+        // Last resort: drop customDatasetsMeta too so cockpit & theme preferences still survive
+        try {
+          const minimal: ColumnFolioWorkspaceState = {
+            ...withoutSnapshots,
+            customDatasetsMeta: [],
+          };
+          const minimalJson = JSON.stringify(minimal);
+          window.localStorage.setItem(WORKSPACE_STORAGE_KEY, minimalJson);
+          cachedRawString = minimalJson;
+        } catch {
+          // Ignore browser storage quota/private-mode errors cleanly
+        }
       }
     }
   }
@@ -373,20 +406,22 @@ export function saveCustomDatasetToWorkspace(dataset: ParsedDataset): {
   truncated: boolean;
 } {
   const nowIso = new Date().toISOString();
+  const originalRowCount = dataset.originalRowCount ?? dataset.rows.length;
+  const colCount = Math.max(1, dataset.headers.length);
+  const maxRowsForCells = Math.max(1, Math.floor(MAX_SNAPSHOT_CELLS / colCount));
+  const rowCap = Math.min(MAX_SNAPSHOT_ROWS, maxRowsForCells);
+  const truncated = Boolean(dataset.isTruncatedPreview) || originalRowCount > rowCap;
+
   const meta: SavedCustomDatasetMeta = {
     id: dataset.id,
     name: dataset.name,
     sourceFormat: dataset.sourceFormat,
-    rowCount: dataset.rows.length,
+    rowCount: originalRowCount,
     columnCount: dataset.headers.length,
     byteSize: dataset.byteSize,
     savedAtIso: nowIso,
+    isTruncatedPreview: truncated,
   };
-
-  const colCount = Math.max(1, dataset.headers.length);
-  const maxRowsForCells = Math.max(100, Math.floor(MAX_SNAPSHOT_CELLS / colCount));
-  const rowCap = Math.min(MAX_SNAPSHOT_ROWS, maxRowsForCells);
-  const truncated = dataset.rows.length > rowCap;
 
   const snapshot: SavedCustomDatasetSnapshot = {
     id: dataset.id,
@@ -397,6 +432,8 @@ export function saveCustomDatasetToWorkspace(dataset: ParsedDataset): {
     byteSize: dataset.byteSize,
     savedAtIso: nowIso,
     truncated,
+    originalRowCount,
+    isTruncatedPreview: truncated,
   };
 
   patchWorkspaceState((prev) => ({

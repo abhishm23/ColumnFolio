@@ -47,11 +47,11 @@ export function ChartReadoutBar({
     >
       {isActive ? (
         <>
-          <div className="min-w-0 truncate font-medium" style={{ color: theme.ink }}>
+          <div className="min-w-0 font-medium leading-snug break-words" style={{ color: theme.ink }}>
             {activeLeft}
           </div>
           <div
-            className="min-w-0 truncate font-mono tabular-nums text-[11px] sm:text-xs sm:text-right shrink-0"
+            className="min-w-0 font-mono tabular-nums text-[11px] sm:text-xs sm:text-right leading-snug break-words"
             style={{ color: theme.ink, fontFamily: CHART_MONO_FONT }}
           >
             {activeRight}
@@ -59,7 +59,7 @@ export function ChartReadoutBar({
         </>
       ) : (
         <span
-          className="text-[11px] truncate"
+          className="text-[11px] leading-snug break-words"
           style={{ color: theme.inkMuted, fontFamily: CHART_MONO_FONT }}
         >
           {idleMessage}

@@ -1,4 +1,4 @@
-import { Code2, Lock, Mail, ShieldCheck, X } from 'lucide-react';
+import { Code2, Lock, Mail, MessageSquarePlus, ShieldCheck, X } from 'lucide-react';
 import { useEffect } from 'react';
 
 interface TermsModalProps {
@@ -8,10 +8,11 @@ interface TermsModalProps {
 }
 
 export const COLUMNFOLIO_GITHUB_URL = 'https://github.com/abhishm23/ColumnFolio';
+export const COLUMNFOLIO_ISSUES_URL = 'https://github.com/abhishm23/ColumnFolio/issues';
 export const COLUMNFOLIO_CONTACT_EMAIL = 'rulefolio@proton.me';
 export const COLUMNFOLIO_ON_DEVICE_BADGE = '100% On-Device · Zero Server Upload';
 export const COLUMNFOLIO_ZERO_LIABILITY_FOOTER =
-  'Generated Locally in ColumnFolio (Diagnostic Draft — Not a Statutory Audit). 100% browser-local MIT open-source utility, zero backend/AI, as-is ₹0 liability — verify figures independently before business or portal use.';
+  'Generated Locally in ColumnFolio (Diagnostic Draft — Not a Statutory Audit). Open-source educational & research MIT utility, zero backend/AI, as-is ₹0 liability — verify figures independently before business or portal use.';
 
 export function TermsModal({ open, onClose, dark }: TermsModalProps) {
   useEffect(() => {
@@ -132,6 +133,29 @@ export function TermsModal({ open, onClose, dark }: TermsModalProps) {
               CSV and macro-free XLSX exports.
             </p>
           </section>
+
+          <section className="space-y-1 border-t border-current/10 pt-3.5">
+            <h3 className="font-serif text-lg">5. Open-Source Contact &amp; Suggestions</h3>
+            <p className={mutedCls}>
+              Suggestions, edge-case samples, and bug reports are welcome directly at{' '}
+              <a
+                href={`mailto:${COLUMNFOLIO_CONTACT_EMAIL}?subject=${encodeURIComponent('ColumnFolio Suggestion / Feedback')}`}
+                className={`font-mono underline ${brassCls}`}
+              >
+                {COLUMNFOLIO_CONTACT_EMAIL}
+              </a>{' '}
+              or via{' '}
+              <a
+                href={COLUMNFOLIO_GITHUB_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={`font-mono underline ${brassCls}`}
+              >
+                {COLUMNFOLIO_GITHUB_URL}
+              </a>{' '}
+              (no GitHub account required for email feedback).
+            </p>
+          </section>
         </div>
 
         <div className="mt-5 flex flex-wrap items-center justify-between gap-2.5 border-t border-current/12 pt-4">
@@ -142,6 +166,15 @@ export function TermsModal({ open, onClose, dark }: TermsModalProps) {
             >
               <Mail className="h-3.5 w-3.5 shrink-0" />
               <span>{COLUMNFOLIO_CONTACT_EMAIL}</span>
+            </a>
+            <a
+              href={COLUMNFOLIO_ISSUES_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={`inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-[11px] font-medium transition-opacity hover:opacity-85 ${insetCls} ${mutedCls}`}
+            >
+              <MessageSquarePlus className="h-3.5 w-3.5 shrink-0" />
+              <span>Suggest Improvement</span>
             </a>
             <a
               href={COLUMNFOLIO_GITHUB_URL}

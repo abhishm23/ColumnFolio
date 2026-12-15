@@ -36,16 +36,97 @@ import {
   Spatial3DSpec,
 } from './types';
 
+const MAX_PARETO_ITEMS = 20;
+const MAX_HORIZON_POINTS = 36;
+const MAX_MAP_BUCKETS = 200_000;
+
+const AGGREGATION_RULE_LABELS: Record<ColumnProfile['aggregationRule'], string> = {
+  SUM: 'Total Sum',
+  LAST_SNAPSHOT: 'Closing Snapshot',
+  WEIGHTED_MEAN: 'Weighted Mean',
+  COUNT_DISTINCT: 'Distinct Count',
+  GROUP_BY: 'Grouped',
+};
+
+function sqlId(col: ColumnProfile | undefined, fallback: string): string {
+  const raw = col?.name?.trim();
+  if (!raw) return fallback;
+  if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(raw)) return raw;
+  const cleaned = raw.replace(/[\r\n\u0000"]/g, '');
+  return cleaned ? `"${cleaned}"` : fallback;
+}
+
+function sqlLit(val: string): string {
+  return `'${val.replace(/[\r\n\u0000]+/g, ' ').replace(/'/g, "''")}'`;
+}
+
+function capHorizonSeries(
+  points: SeriesPoint[],
+  downsampleStride = true,
+  maxPoints = MAX_HORIZON_POINTS,
+): SeriesPoint[] {
+  if (points.length <= maxPoints) return points;
+  if (!downsampleStride) return points.slice(0, maxPoints);
+  const out: SeriesPoint[] = new Array(maxPoints);
+  const span = points.length - 1;
+  for (let i = 0; i < maxPoints; i++) {
+    const idx = Math.round((i * span) / (maxPoints - 1));
+    out[i] = points[idx];
+  }
+  return out;
+}
+
+function capParetoItems(items: ParetoItem[], maxItems = MAX_PARETO_ITEMS): ParetoItem[] {
+  if (items.length <= maxItems) return items;
+  const head = items.slice(0, maxItems - 1);
+  let remPrimary = 0;
+  let remSecondary = 0;
+  let remShare = 0;
+  for (let i = maxItems - 1; i < items.length; i++) {
+    remPrimary += items[i].primaryValue;
+    remSecondary += items[i].secondaryValue;
+    remShare += items[i].sharePct;
+  }
+  const prevCum = head.length > 0 ? head[head.length - 1].cumulativeSharePct : 0;
+  head.push({
+    entity: `Other (${(items.length - (maxItems - 1)).toLocaleString()} remaining)`,
+    primaryValue: remPrimary,
+    secondaryValue: remSecondary,
+    sharePct: remShare,
+    cumulativeSharePct: Math.min(100, prevCum + remShare),
+    flagLabel: 'Long tail',
+  });
+  return head;
+}
+
+function resolveBucketKey<T>(map: Map<string, T>, rawKey: string): string {
+  if (map.has(rawKey) || map.size < MAX_MAP_BUCKETS) return rawKey;
+  return 'Other (Long Tail)';
+}
+
 function findCol(profile: DatasetProfile, patterns: RegExp[], codes?: ColumnProfile['storageCode'][]): ColumnProfile | undefined {
   return profile.columns.find(
     (c) =>
+      c.validCount > 0 &&
       (!codes || codes.includes(c.storageCode)) &&
       patterns.some((rx) => rx.test(c.normalizedName)),
   );
 }
 
-function getNum(rows: string[][], rowIdx: number, col?: ColumnProfile): number {
+function readNum(
+  rows: string[][],
+  rowIdx: number,
+  col: ColumnProfile | undefined,
+  cache?: Map<number, Float64Array>,
+  origIndices?: number[] | null,
+): number {
   if (!col) return 0;
+  const cached = cache?.get(col.index);
+  if (cached) {
+    const origIdx = origIndices ? origIndices[rowIdx] : rowIdx;
+    const v = cached[origIdx];
+    return Number.isFinite(v) ? v : 0;
+  }
   const raw = rows[rowIdx]?.[col.index] ?? '';
   const parsed = parseFinancialNumber(raw);
   if (!parsed) return 0;
@@ -56,6 +137,14 @@ function getStr(rows: string[][], rowIdx: number, col?: ColumnProfile): string {
   if (!col) return 'All';
   const v = (rows[rowIdx]?.[col.index] ?? '').trim();
   return v.length > 0 ? v : 'Unspecified';
+}
+
+function collectSortedUnique(rows: string[][], col?: ColumnProfile): string[] {
+  const seen = new Set<string>();
+  for (let r = 0; r < rows.length; r++) {
+    seen.add(getStr(rows, r, col));
+  }
+  return Array.from(seen).sort();
 }
 
 export function buildDeterministicAnalysis(
@@ -78,6 +167,7 @@ export function buildDeterministicAnalysis(
   const availableSlicers = profile.columns
     .filter(
       (c) =>
+        c.validCount > 0 &&
         (c.functionalRole === 'Categorical Dimension' ||
           c.functionalRole === 'Time Anchor' ||
           c.functionalRole === 'Foreign / Hierarchy Key') &&
@@ -86,28 +176,53 @@ export function buildDeterministicAnalysis(
     )
     .slice(0, 4)
     .map((c) => {
-      const vals = Array.from(
-        new Set(dataset.rows.map((r) => (r[c.index] ?? '').trim()).filter((v) => v.length > 0)),
-      ).sort();
-      return { columnName: c.name, values: vals };
+      const seen = new Set<string>();
+      for (let r = 0; r < dataset.rows.length; r++) {
+        const v = (dataset.rows[r]?.[c.index] ?? '').trim();
+        if (v.length > 0) {
+          seen.add(v);
+        }
+      }
+      return { columnName: c.name, values: Array.from(seen).sort() };
     });
 
-  // Apply active slicers deterministically
+  // Apply active slicers deterministically while tracking original row indices for O(1) cache lookup
   const activeFilterEntries = Object.entries(slicerFilters).filter(
     ([, val]) => val && val !== 'ALL',
   );
-  const filteredRows =
-    activeFilterEntries.length === 0
-      ? dataset.rows
-      : dataset.rows.filter((row) =>
-          activeFilterEntries.every(([colName, targetVal]) => {
-            const col = profile.columns.find((c) => c.name === colName);
-            if (!col) return true;
-            return (row[col.index] ?? '').trim() === targetVal;
-          }),
-        );
+  let filteredRows: string[][] = dataset.rows;
+  let filteredRowIndices: number[] | null = null;
+  if (activeFilterEntries.length > 0) {
+    const resolvedFilters = activeFilterEntries.map(([colName, targetVal]) => ({
+      colIdx: profile.columns.find((c) => c.name === colName)?.index ?? -1,
+      targetVal,
+    }));
+    const matchedRows: string[][] = [];
+    const matchedIdx: number[] = [];
+    for (let r = 0; r < dataset.rows.length; r++) {
+      const row = dataset.rows[r];
+      let ok = true;
+      for (let f = 0; f < resolvedFilters.length; f++) {
+        const { colIdx, targetVal } = resolvedFilters[f];
+        if (colIdx >= 0 && (row[colIdx] ?? '').trim() !== targetVal) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        matchedRows.push(row);
+        matchedIdx.push(r);
+      }
+    }
+    if (matchedRows.length > 0) {
+      filteredRows = matchedRows;
+      filteredRowIndices = matchedIdx;
+    }
+  }
 
-  const rows = filteredRows.length > 0 ? filteredRows : dataset.rows;
+  const rows = filteredRows;
+  const getNum = (_rows: string[][], rowIdx: number, col?: ColumnProfile) =>
+    readNum(rows, rowIdx, col, dataset.numericColumnsCache, filteredRowIndices);
   const { primary: primaryProblem, secondary: secondaryProblems } = matchBusinessProblems(profile);
 
   let headlineFinding = '';
@@ -115,17 +230,20 @@ export function buildDeterministicAnalysis(
   let kpis: KpiCardSpec[] = [];
   let bridgeTitle = '';
   let bridgeSubtitle = '';
+  let bridgeCurrency: CurrencyDetected = currency;
   let bridgeSteps: BridgeStep[] = [];
   let horizonTitle = '';
   let horizonSubtitle = '';
   let horizonPrimaryLabel = '';
   let horizonSecondaryLabel = '';
   let horizonThresholdLabel: string | undefined;
+  let horizonCurrency: CurrencyDetected = currency;
   let horizonSeries: SeriesPoint[] = [];
   let paretoTitle = '';
   let paretoSubtitle = '';
   let paretoPrimaryLabel = '';
   let paretoSecondaryLabel = '';
+  let paretoCurrency: CurrencyDetected = currency;
   let paretoItems: ParetoItem[] = [];
   let hypotheses: HypothesisVerdict[] = [];
   let recommendedActions: string[] = [];
@@ -136,15 +254,20 @@ export function buildDeterministicAnalysis(
     // 4-Way Price-Volume-Mix-Cost Margin Bridge
     const periodCol = findCol(profile, [/period|month|quarter|sale_date|date/]);
     const itemCol = findCol(profile, [/item|sku|product|category|segment/]);
-    const qtyCol = findCol(profile, [/qty|quantity|units|volume/], ['Q', 'N']);
-    const priceCol = findCol(profile, [/unit_price|price/], ['M', 'R']);
+    const qtyCol =
+      profile.columns.find(
+        (c) =>
+          c.validCount > 0 &&
+          !c.isCumulativeOrStock &&
+          (c.storageCode === 'Q' || c.storageCode === 'N') &&
+          /qty|quantity|units|volume/.test(c.normalizedName),
+      ) ?? findCol(profile, [/qty|quantity|units|volume/], ['Q', 'N']);
+    const priceCol = findCol(profile, [/unit_price|selling_price|price/], ['M', 'R']);
     const revCol = findCol(profile, [/net_sales|revenue|gross_sales|sales/], ['M']);
     const unitCostCol = findCol(profile, [/unit_cost|std_cost|input_cost/], ['M', 'R']);
     const totalCostCol = findCol(profile, [/(^|_)(cogs|total_cost|cost_amt)($|_)/], ['M']);
 
-    const periods = Array.from(
-      new Set(rows.map((_, idx) => getStr(rows, idx, periodCol))),
-    ).sort();
+    const periods = collectSortedUnique(rows, periodCol);
     const p0 = periods[0] ?? 'Base';
     const p1 = periods[periods.length - 1] ?? 'Current';
 
@@ -160,7 +283,7 @@ export function buildDeterministicAnalysis(
 
     for (let r = 0; r < rows.length; r++) {
       const per = getStr(rows, r, periodCol);
-      const sku = getStr(rows, r, itemCol);
+      const sku = resolveBucketKey(skuMap, getStr(rows, r, itemCol));
       const q = Math.max(0, getNum(rows, r, qtyCol));
       const rev = revCol
         ? getNum(rows, r, revCol)
@@ -223,8 +346,13 @@ export function buildDeterministicAnalysis(
     }
 
     const gpDelta = gp1 - gp0;
-    const gm0Pct = rev0Total > 0 ? gp0 / rev0Total : 0;
-    const gm1Pct = rev1Total > 0 ? gp1 / rev1Total : gm0Pct;
+    const rev1Actual = periods.length > 1 ? rev1Total : rev0Total;
+    const hasValidGm0 = rev0Total > 0;
+    const hasValidGm1 = rev1Actual > 0;
+    const gm0Pct = hasValidGm0 ? gp0 / rev0Total : 0;
+    const gm1Pct = hasValidGm1 ? gp1 / rev1Actual : 0;
+    const gm0Label = hasValidGm0 ? fmt(gm0Pct, true) : 'N/A';
+    const gm1Label = hasValidGm1 ? fmt(gm1Pct, true) : 'N/A';
 
     const drivers = [
       { name: 'Unit Cost Inflation', val: costEffect },
@@ -236,20 +364,20 @@ export function buildDeterministicAnalysis(
     const worstDrag = drivers[0];
     headlineFinding =
       gpDelta < 0
-        ? `Gross profit declined by ${fmt(Math.abs(gpDelta))} (${fmt(gm0Pct, true)} → ${fmt(gm1Pct, true)}), primarily driven by ${worstDrag.name} (${fmt(worstDrag.val, false, true)}).`
-        : `Gross profit expanded by ${fmt(gpDelta)} to ${fmt(gp1)} (${fmt(gm1Pct, true)} margin), anchored by ${drivers[drivers.length - 1].name}.`;
+        ? `Gross profit declined by ${fmt(Math.abs(gpDelta))} (${gm0Label} → ${gm1Label}), primarily driven by ${worstDrag.name} (${fmt(worstDrag.val, false, true)}).`
+        : `Gross profit expanded by ${fmt(gpDelta)} to ${fmt(gp1)} (${gm1Label} margin), anchored by ${drivers[drivers.length - 1].name}.`;
 
-    executiveSummary = `Comparing ${p0} against ${p1} across ${skuMap.size} product lines: total revenue moved from ${fmt(rev0Total)} to ${fmt(rev1Total || rev0Total)}, while exact 4-way decomposition isolates Volume (${fmt(volumeEffect, false, true)}), Mix (${fmt(mixEffect, false, true)}), Price (${fmt(priceEffect, false, true)}), and Unit Cost (${fmt(costEffect, false, true)}).`;
+    executiveSummary = `Comparing ${p0} against ${p1} across ${skuMap.size} product lines: total revenue moved from ${fmt(rev0Total)} to ${fmt(rev1Actual)}, while exact 4-way decomposition isolates Volume (${fmt(volumeEffect, false, true)}), Mix (${fmt(mixEffect, false, true)}), Price (${fmt(priceEffect, false, true)}), and Unit Cost (${fmt(costEffect, false, true)}).`;
 
     kpis = [
       {
         id: 'rev1',
         label: `${p1} Net Revenue`,
-        formattedValue: fmt(rev1Total || rev0Total),
-        rawValue: rev1Total || rev0Total,
+        formattedValue: fmt(rev1Actual),
+        rawValue: rev1Actual,
         unitHint: `${periods.length} periods · ${rows.length} rows`,
-        deltaLabel: rev0Total > 0 && periods.length > 1 ? `${fmt((rev1Total - rev0Total) / rev0Total, true, true)} vs ${p0}` : 'Baseline Period',
-        sentiment: rev1Total >= rev0Total ? 'positive' : 'negative',
+        deltaLabel: rev0Total > 0 && periods.length > 1 ? `${fmt((rev1Actual - rev0Total) / rev0Total, true, true)} vs ${p0}` : 'Baseline Period',
+        sentiment: rev1Actual >= rev0Total ? 'positive' : 'negative',
         formulaNote: 'SUM(qty × realized_unit_price) at SKU-period grain',
       },
       {
@@ -257,7 +385,7 @@ export function buildDeterministicAnalysis(
         label: `${p1} Gross Profit`,
         formattedValue: fmt(gp1),
         rawValue: gp1,
-        unitHint: `Margin ${fmt(gm1Pct, true)}`,
+        unitHint: hasValidGm1 ? `Margin ${gm1Label}` : 'Margin N/A (Net Sales <= 0)',
         deltaLabel: `${fmt(gpDelta, false, true)} bridge delta`,
         sentiment: gpDelta >= 0 ? 'positive' : 'negative',
         formulaNote: 'Net Revenue − Direct COGS',
@@ -293,7 +421,7 @@ export function buildDeterministicAnalysis(
       { label: 'Product Mix Shift', value: mixEffect, runningTotal: (run += mixEffect), stepType: mixEffect >= 0 ? 'positive' : 'negative', detail: 'Share shift across high vs low margin SKUs' },
       { label: 'Selling Price', value: priceEffect, runningTotal: (run += priceEffect), stepType: priceEffect >= 0 ? 'positive' : 'negative', detail: 'Realized unit price delta on Q1 units' },
       { label: 'Unit Cost', value: costEffect, runningTotal: (run += costEffect), stepType: costEffect >= 0 ? 'positive' : 'negative', detail: 'Input unit cost delta on Q1 units' },
-      { label: `${p1} Gross Profit`, value: gp1, runningTotal: gp1, stepType: 'total', detail: `Closing margin: ${fmt(gm1Pct, true)}` },
+      { label: `${p1} Gross Profit`, value: gp1, runningTotal: gp1, stepType: 'total', detail: hasValidGm1 ? `Closing margin: ${gm1Label}` : 'Closing margin: N/A (Net Sales <= 0)' },
     ];
 
     // Horizon series across all periods
@@ -312,9 +440,11 @@ export function buildDeterministicAnalysis(
     horizonSubtitle = 'Tracks top-line sales growth against actual gross profit retention across periods';
     horizonPrimaryLabel = 'Net Revenue';
     horizonSecondaryLabel = 'Gross Profit';
-    horizonSeries = Array.from(byPeriod.entries())
-      .sort((a, b) => a[0].localeCompare(b[0]))
-      .map(([xLabel, v]) => ({ xLabel, primary: v.rev, secondary: v.gp }));
+    horizonSeries = capHorizonSeries(
+      Array.from(byPeriod.entries())
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([xLabel, v]) => ({ xLabel, primary: v.rev, secondary: v.gp })),
+    );
 
     // Pareto by SKU
     const skuList = Array.from(skuMap.entries())
@@ -371,22 +501,41 @@ export function buildDeterministicAnalysis(
       `Audit bottom-quartile margin SKUs in the Pareto table before approving promotional volume discounts.`,
     ];
 
-    verificationSql = `-- Reproducible 4-Way Price-Volume-Mix-Cost Margin Bridge (RCA P09)
+    const revExprSql = revCol
+      ? sqlId(revCol, 'net_sales_inr')
+      : qtyCol && priceCol
+        ? `${sqlId(qtyCol, 'qty')} * ${sqlId(priceCol, 'unit_price')}`
+        : '0';
+    const costExprSql =
+      totalCostCol && totalCostCol.index !== unitCostCol?.index
+        ? sqlId(totalCostCol, 'cogs_inr')
+        : qtyCol && unitCostCol
+          ? `${sqlId(qtyCol, 'qty')} * ${sqlId(unitCostCol, 'unit_cost')}`
+          : '0';
+    const qtyExprSql = qtyCol ? `SUM(${sqlId(qtyCol, 'qty')})` : 'COUNT(*)';
+    const p0Lit = sqlLit(p0);
+    const p1Lit = sqlLit(p1);
+    const gpVarExprSql =
+      periods.length > 1
+        ? `SUM(CASE WHEN period = ${p1Lit} THEN rev - cogs WHEN period = ${p0Lit} THEN -(rev - cogs) ELSE 0 END)`
+        : '0';
+
+    verificationSql = `-- Reproducible 4-Way Price-Volume-Mix-Cost Margin Bridge
 WITH sku_period AS (
   SELECT
-    ${periodCol?.name ?? 'period'} AS period,
-    ${itemCol?.name ?? 'item_id'} AS item_id,
-    SUM(${qtyCol?.name ?? 'qty'}) AS qty,
-    SUM(${revCol ? revCol.name : `${qtyCol?.name ?? 'qty'} * ${priceCol?.name ?? 'unit_price'}`}) AS rev,
-    SUM(${totalCostCol && totalCostCol.index !== unitCostCol?.index ? totalCostCol.name : `${qtyCol?.name ?? 'qty'} * ${unitCostCol?.name ?? 'unit_cost'}`}) AS cogs
+    ${periodCol ? sqlId(periodCol, 'period') : "'All'"} AS period,
+    ${itemCol ? sqlId(itemCol, 'item_id') : "'All'"} AS item_id,
+    ${qtyExprSql} AS qty,
+    SUM(${revExprSql}) AS rev,
+    SUM(${costExprSql}) AS cogs
   FROM ledger_table
   GROUP BY 1, 2
 )
 SELECT
   item_id,
-  SUM(CASE WHEN period = '${p0}' THEN rev - cogs ELSE 0 END) AS base_gp,
-  SUM(CASE WHEN period = '${p1}' THEN rev - cogs ELSE 0 END) AS current_gp,
-  SUM(CASE WHEN period = '${p1}' THEN rev - cogs ELSE -(rev - cogs) END) AS gp_variance
+  SUM(CASE WHEN period = ${p0Lit} THEN rev - cogs ELSE 0 END) AS base_gp,
+  SUM(CASE WHEN period = ${p1Lit} THEN rev - cogs ELSE 0 END) AS current_gp,
+  ${gpVarExprSql} AS gp_variance
 FROM sku_period
 GROUP BY 1
 ORDER BY gp_variance ASC;`;
@@ -411,7 +560,7 @@ ORDER BY gp_variance ASC;`;
     const bucketAgg = new Map<string, { clearDue: number; disputed: number }>();
 
     for (let r = 0; r < rows.length; r++) {
-      const cust = getStr(rows, r, custCol);
+      const cust = resolveBucketKey(custAgg, getStr(rows, r, custCol));
       const gross = getNum(rows, r, grossCol);
       const app = getNum(rows, r, appliedCol);
       const unapp = getNum(rows, r, unappliedCol);
@@ -513,9 +662,12 @@ ORDER BY gp_variance ASC;`;
     horizonSubtitle = 'Compares actionable cash collection against blocked commercial disputes across ageing cohorts';
     horizonPrimaryLabel = 'Clear Collectible';
     horizonSecondaryLabel = 'Disputed Hold';
-    horizonSeries = Array.from(bucketAgg.entries())
-      .sort((a, b) => a[0].localeCompare(b[0]))
-      .map(([xLabel, v]) => ({ xLabel, primary: v.clearDue, secondary: v.disputed }));
+    horizonSeries = capHorizonSeries(
+      Array.from(bucketAgg.entries())
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([xLabel, v]) => ({ xLabel, primary: v.clearDue, secondary: v.disputed })),
+      false,
+    );
 
     const sortedCust = Array.from(custAgg.entries()).sort((a, b) => b[1].clearDue - a[1].clearDue);
     const totClear = sortedCust.reduce((s, [, v]) => s + v.clearDue, 0) || 1;
@@ -564,15 +716,21 @@ ORDER BY gp_variance ASC;`;
       `Route ${fmt(totalDisputed)} in disputed invoices to commercial & logistics owners with 5-day SLA.`,
     ];
 
-    verificationSql = `-- Reproducible Receivables Triage & Clear-Due Query (RCA P03)
+    const custExprSql = custCol ? sqlId(custCol, 'customer') : "'All'";
+    const invExprSql = invCol ? `COUNT(DISTINCT ${sqlId(invCol, 'invoice_id')})` : 'COUNT(*)';
+    const grossExprSql = grossCol ? sqlId(grossCol, 'gross_inr') : '0';
+    const appExprSql = appliedCol ? sqlId(appliedCol, 'applied_inr') : '0';
+    const dispExprSql = disputedCol ? sqlId(disputedCol, 'disputed_inr') : '0';
+    const dpdExprSql = dpdCol ? `MAX(${sqlId(dpdCol, 'days_overdue')})` : '0';
+    verificationSql = `-- Reproducible Receivables Triage & Clear-Due Query
 SELECT
-  ${custCol?.name ?? 'party_id'} AS customer,
-  COUNT(DISTINCT ${invCol?.name ?? 'invoice_id'}) AS invoice_count,
-  SUM(${grossCol?.name ?? 'gross_inr'}) AS gross_billed,
-  SUM(${appliedCol?.name ?? 'applied_inr'}) AS applied_cash,
-  SUM(${disputedCol?.name ?? 'disputed_inr'}) AS disputed_hold,
-  SUM(${grossCol?.name ?? 'gross_inr'} - ${appliedCol?.name ?? 'applied_inr'} - ${disputedCol?.name ?? 'disputed_inr'}) AS clear_collectible_due,
-  MAX(${dpdCol?.name ?? 'days_overdue'}) AS max_dpd
+  ${custExprSql} AS customer,
+  ${invExprSql} AS invoice_count,
+  SUM(${grossExprSql}) AS gross_billed,
+  SUM(${appExprSql}) AS applied_cash,
+  SUM(${dispExprSql}) AS disputed_hold,
+  SUM(${grossExprSql} - ${appExprSql} - ${dispExprSql}) AS clear_collectible_due,
+  ${dpdExprSql} AS max_dpd
 FROM ar_ledger
 GROUP BY 1
 ORDER BY clear_collectible_due DESC;`;
@@ -586,7 +744,7 @@ ORDER BY clear_collectible_due DESC;`;
     const contrCol = findCol(profile, [/contraction|downgrade/], ['M']);
     const churnCol = findCol(profile, [/churn|lost_mrr/], ['M']);
 
-    const periods = Array.from(new Set(rows.map((_, i) => getStr(rows, i, periodCol)))).sort();
+    const periods = collectSortedUnique(rows, periodCol);
     const firstPeriod = periods[0] ?? 'Start';
     const lastPeriod = periods[periods.length - 1] ?? 'End';
 
@@ -602,7 +760,7 @@ ORDER BY clear_collectible_due DESC;`;
 
     for (let r = 0; r < rows.length; r++) {
       const per = getStr(rows, r, periodCol);
-      const seg = getStr(rows, r, segCol);
+      const seg = resolveBucketKey(bySeg, getStr(rows, r, segCol));
       const op = getNum(rows, r, openCol);
       const nw = Math.abs(getNum(rows, r, newCol));
       const ex = Math.abs(getNum(rows, r, expCol));
@@ -706,9 +864,11 @@ ORDER BY clear_collectible_due DESC;`;
     horizonSubtitle = 'Compares closing recurring revenue stock against retained opening cohort base';
     horizonPrimaryLabel = 'Closing MRR';
     horizonSecondaryLabel = 'Opening Cohort Base';
-    horizonSeries = Array.from(byPeriod.entries())
-      .sort((a, b) => a[0].localeCompare(b[0]))
-      .map(([xLabel, v]) => ({ xLabel, primary: v.close, secondary: v.open }));
+    horizonSeries = capHorizonSeries(
+      Array.from(byPeriod.entries())
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([xLabel, v]) => ({ xLabel, primary: v.close, secondary: v.open })),
+    );
 
     const segList = Array.from(bySeg.entries()).sort((a, b) => b[1].closeMrr - a[1].closeMrr);
     const totCloseSeg = segList.reduce((s, [, v]) => s + Math.max(0, v.closeMrr), 0) || 1;
@@ -717,18 +877,20 @@ ORDER BY clear_collectible_due DESC;`;
     paretoSubtitle = 'Exposes customer tiers where new logos mask negative net cohort movement';
     paretoPrimaryLabel = 'Closing MRR';
     paretoSecondaryLabel = 'Net Cohort Flow';
-    paretoItems = segList.map(([entity, v]) => {
-      const sh = (Math.max(0, v.closeMrr) / totCloseSeg) * 100;
-      cum += sh;
-      return {
-        entity,
-        primaryValue: v.closeMrr,
-        secondaryValue: v.netExpansion,
-        sharePct: sh,
-        cumulativeSharePct: cum,
-        flagLabel: v.netExpansion >= 0 ? 'Net Expanding' : `Churn ${fmt(v.churn)}`,
-      };
-    });
+    paretoItems = capParetoItems(
+      segList.map(([entity, v]) => {
+        const sh = (Math.max(0, v.closeMrr) / totCloseSeg) * 100;
+        cum += sh;
+        return {
+          entity,
+          primaryValue: v.closeMrr,
+          secondaryValue: v.netExpansion,
+          sharePct: sh,
+          cumulativeSharePct: cum,
+          flagLabel: v.netExpansion >= 0 ? 'Net Expanding' : `Churn ${fmt(v.churn)}`,
+        };
+      }),
+    );
 
     hypotheses = [
       {
@@ -757,16 +919,22 @@ ORDER BY clear_collectible_due DESC;`;
       `Audit downgrade reasons where contraction accounts for ${fmt(totalChurn + totalContr > 0 ? totalContr / (totalChurn + totalContr) : 0, true)} of total MRR loss.`,
     ];
 
-    verificationSql = `-- Reproducible Recurring Retention Bridge (Playbook X3)
+    const perSql = periodCol ? sqlId(periodCol, 'period') : "'All'";
+    const openSql = openCol ? sqlId(openCol, 'opening_mrr') : '0';
+    const churnSql = churnCol ? sqlId(churnCol, 'churn_mrr') : '0';
+    const contrSql = contrCol ? sqlId(contrCol, 'contraction_mrr') : '0';
+    const expSql = expCol ? sqlId(expCol, 'expansion_mrr') : '0';
+    const newSql = newCol ? sqlId(newCol, 'new_mrr') : '0';
+    verificationSql = `-- Reproducible Recurring Retention Bridge
 SELECT
-  ${periodCol?.name ?? 'period'} AS period,
-  SUM(${openCol?.name ?? 'opening_mrr'}) AS opening_mrr,
-  -SUM(${churnCol?.name ?? 'churn_mrr'}) AS churn_mrr,
-  -SUM(${contrCol?.name ?? 'contraction_mrr'}) AS contraction_mrr,
-  SUM(${expCol?.name ?? 'expansion_mrr'}) AS expansion_mrr,
-  SUM(${newCol?.name ?? 'new_mrr'}) AS new_mrr,
-  ROUND(SUM(${openCol?.name ?? 'opening_mrr'} - ${churnCol?.name ?? 'churn_mrr'} - ${contrCol?.name ?? 'contraction_mrr'}) * 100.0 / NULLIF(SUM(${openCol?.name ?? 'opening_mrr'}), 0), 2) AS grr_pct,
-  ROUND(SUM(${openCol?.name ?? 'opening_mrr'} - ${churnCol?.name ?? 'churn_mrr'} - ${contrCol?.name ?? 'contraction_mrr'} + ${expCol?.name ?? 'expansion_mrr'}) * 100.0 / NULLIF(SUM(${openCol?.name ?? 'opening_mrr'}), 0), 2) AS nrr_pct
+  ${perSql} AS period,
+  SUM(${openSql}) AS opening_mrr,
+  -SUM(${churnSql}) AS churn_mrr,
+  -SUM(${contrSql}) AS contraction_mrr,
+  SUM(${expSql}) AS expansion_mrr,
+  SUM(${newSql}) AS new_mrr,
+  ROUND(SUM(${openSql} - ${churnSql} - ${contrSql}) * 100.0 / NULLIF(SUM(${openSql}), 0), 2) AS grr_pct,
+  ROUND(SUM(${openSql} - ${churnSql} - ${contrSql} + ${expSql}) * 100.0 / NULLIF(SUM(${openSql}), 0), 2) AS nrr_pct
 FROM subscription_ledger
 GROUP BY 1
 ORDER BY 1;`;
@@ -790,7 +958,7 @@ ORDER BY 1;`;
     const supMap = new Map<string, { billed: number; overbill: number; blockedBank: number }>();
 
     for (let r = 0; r < rows.length; r++) {
-      const sup = getStr(rows, r, supCol);
+      const sup = resolveBucketKey(supMap, getStr(rows, r, supCol));
       const poRate = getNum(rows, r, poRateCol);
       const invRate = getNum(rows, r, invRateCol);
       const accQty = getNum(rows, r, accQtyCol);
@@ -937,14 +1105,21 @@ ORDER BY 1;`;
       `Complete phone callback to known supplier contacts before releasing ${fmt(unverifiedBankExposure)} tied to bank detail changes.`,
     ];
 
-    verificationSql = `-- Reproducible 3-Way Payables Match & Bank Control (RCA P05)
+    const poSql = poCol ? sqlId(poCol, 'po_line') : "'All'";
+    const supSql = supCol ? sqlId(supCol, 'supplier') : "'All'";
+    const bqSql = billQtyCol ? sqlId(billQtyCol, 'billed_qty') : '0';
+    const aqSql = accQtyCol ? sqlId(accQtyCol, 'accepted_qty') : '0';
+    const prSql = poRateCol ? sqlId(poRateCol, 'po_rate') : '0';
+    const irSql = invRateCol ? sqlId(invRateCol, 'inv_rate') : '0';
+    const verSql = verCol ? sqlId(verCol, 'bank_verified') : '1';
+    verificationSql = `-- Reproducible 3-Way Payables Match & Bank Control
 SELECT
-  ${poCol?.name ?? 'po_line'} AS po_line,
-  ${supCol?.name ?? 'supplier'} AS supplier,
-  (${billQtyCol?.name ?? 'billed_qty'} * (${invRateCol?.name ?? 'inv_rate'} - ${poRateCol?.name ?? 'po_rate'})) AS price_variance,
-  ((${billQtyCol?.name ?? 'billed_qty'} - ${accQtyCol?.name ?? 'accepted_qty'}) * ${poRateCol?.name ?? 'po_rate'}) AS qty_variance,
-  (${accQtyCol?.name ?? 'accepted_qty'} * ${poRateCol?.name ?? 'po_rate'}) AS approved_three_way_amt,
-  ${verCol?.name ?? 'bank_verified'} AS bank_verified
+  ${poSql} AS po_line,
+  ${supSql} AS supplier,
+  (${bqSql} * (${irSql} - ${prSql})) AS price_variance,
+  ((${bqSql} - ${aqSql}) * ${prSql}) AS qty_variance,
+  (${aqSql} * ${prSql}) AS approved_three_way_amt,
+  ${verSql} AS bank_verified
 FROM ap_three_way_ledger
 ORDER BY (price_variance + qty_variance) DESC;`;
   } else if (primaryProblem.problemCode === 'RCA-P21') {
@@ -965,7 +1140,7 @@ ORDER BY (price_variance + qty_variance) DESC;`;
     let totCap = 0, totReq = 0, totWait = 0, totRep = 0, totLostVal = 0;
 
     for (let r = 0; r < rows.length; r++) {
-      const st = getStr(rows, r, stCol);
+      const st = resolveBucketKey(stationAgg, getStr(rows, r, stCol));
       const cap = Math.max(1, getNum(rows, r, grossMinCol));
       const req = getNum(rows, r, reqMinCol);
       const wait = getNum(rows, r, waitMinCol);
@@ -1050,6 +1225,7 @@ ORDER BY (price_variance + qty_variance) DESC;`;
     const spareOrDeficit = netAvail - totReq;
     bridgeTitle = 'Effective Plant Capacity & Downtime Loss Bridge (Minutes)';
     bridgeSubtitle = 'Tracks gross scheduled minutes after waiting delays, active repairs, and required production load';
+    bridgeCurrency = 'NONE';
     bridgeSteps = [
       { label: 'Gross Scheduled Min', value: totCap, runningTotal: totCap, stepType: 'anchor', detail: 'Nominal shift roster' },
       { label: 'Response & Spares Wait', value: -totWait, runningTotal: (run -= totWait), stepType: 'negative', detail: 'Pre-repair waiting loss' },
@@ -1062,11 +1238,15 @@ ORDER BY (price_variance + qty_variance) DESC;`;
     horizonSubtitle = 'Exposes exact bottleneck work centers exceeding 100% net effective minutes';
     horizonPrimaryLabel = 'Required Load (min)';
     horizonSecondaryLabel = 'Net Effective Cap (min)';
-    horizonSeries = stRanked.map((s) => ({
-      xLabel: s.station,
-      primary: s.reqMin,
-      secondary: Math.max(0, s.capMin - s.waitMin - s.repMin),
-    }));
+    horizonCurrency = 'NONE';
+    horizonSeries = capHorizonSeries(
+      stRanked.map((s) => ({
+        xLabel: s.station,
+        primary: s.reqMin,
+        secondary: Math.max(0, s.capMin - s.waitMin - s.repMin),
+      })),
+      false,
+    );
 
     const totLostPareto = stRanked.reduce((s, x) => s + x.lostValue, 0) || 1;
     let cum = 0;
@@ -1074,18 +1254,20 @@ ORDER BY (price_variance + qty_variance) DESC;`;
     paretoSubtitle = 'Prioritizes rapid-response maintenance staging at constrained stations';
     paretoPrimaryLabel = 'Downtime Cost';
     paretoSecondaryLabel = 'Wait Minutes';
-    paretoItems = stRanked.map((s) => {
-      const sh = (s.lostValue / totLostPareto) * 100;
-      cum += sh;
-      return {
-        entity: s.station,
-        primaryValue: s.lostValue,
-        secondaryValue: s.waitMin,
-        sharePct: sh,
-        cumulativeSharePct: cum,
-        flagLabel: `${(s.util * 100).toFixed(1)}% Load`,
-      };
-    });
+    paretoItems = capParetoItems(
+      stRanked.map((s) => {
+        const sh = (s.lostValue / totLostPareto) * 100;
+        cum += sh;
+        return {
+          entity: s.station,
+          primaryValue: s.lostValue,
+          secondaryValue: s.waitMin,
+          sharePct: sh,
+          cumulativeSharePct: cum,
+          flagLabel: `${(s.util * 100).toFixed(1)}% Load`,
+        };
+      }),
+    );
 
     hypotheses = [
       {
@@ -1108,14 +1290,19 @@ ORDER BY (price_variance + qty_variance) DESC;`;
       `Batch similar job families to trim setup changeovers on >95%-loaded stations.`,
     ];
 
-    verificationSql = `-- Reproducible Bottleneck Load & Wait-vs-Repair Decomposition (RCA P21 / P25)
+    const stSql = stCol ? sqlId(stCol, 'station') : "'All'";
+    const reqSql = reqMinCol ? sqlId(reqMinCol, 'required_min') : '0';
+    const grossSql = grossMinCol ? sqlId(grossMinCol, 'gross_min') : '0';
+    const waitSql = waitMinCol ? sqlId(waitMinCol, 'wait_min') : '0';
+    const repSql = repMinCol ? sqlId(repMinCol, 'repair_min') : '0';
+    verificationSql = `-- Reproducible Bottleneck Load & Wait-vs-Repair Decomposition
 SELECT
-  ${stCol?.name ?? 'station'} AS station,
-  SUM(${reqMinCol?.name ?? 'required_min'}) AS required_min,
-  SUM(${grossMinCol?.name ?? 'gross_min'} - ${waitMinCol?.name ?? 'wait_min'} - ${repMinCol?.name ?? 'repair_min'}) AS net_effective_min,
-  ROUND(SUM(${reqMinCol?.name ?? 'required_min'}) * 100.0 / NULLIF(SUM(${grossMinCol?.name ?? 'gross_min'} - ${waitMinCol?.name ?? 'wait_min'} - ${repMinCol?.name ?? 'repair_min'}), 0), 1) AS effective_load_pct,
-  SUM(${waitMinCol?.name ?? 'wait_min'}) AS wait_min,
-  SUM(${repMinCol?.name ?? 'repair_min'}) AS repair_min
+  ${stSql} AS station,
+  SUM(${reqSql}) AS required_min,
+  SUM(${grossSql} - ${waitSql} - ${repSql}) AS net_effective_min,
+  ROUND(SUM(${reqSql}) * 100.0 / NULLIF(SUM(${grossSql} - ${waitSql} - ${repSql}), 0), 1) AS effective_load_pct,
+  SUM(${waitSql}) AS wait_min,
+  SUM(${repSql}) AS repair_min
 FROM plant_slot_ledger
 GROUP BY 1
 ORDER BY effective_load_pct DESC;`;
@@ -1131,7 +1318,7 @@ ORDER BY effective_load_pct DESC;`;
     const taxCol = findCol(profile, [/taxes_paid|tax_paid/], ['M']);
     const cfoCol = findCol(profile, [/net_operating_cash|cfo_inr/], ['M']);
 
-    const periods = Array.from(new Set(rows.map((_, r) => getStr(rows, r, fyCol)))).sort();
+    const periods = collectSortedUnique(rows, fyCol);
     const latestFy = periods[periods.length - 1] ?? 'Current';
     const priorFy = periods.length > 1 ? periods[0] : latestFy;
 
@@ -1142,7 +1329,7 @@ ORDER BY effective_load_pct DESC;`;
 
     for (let r = 0; r < rows.length; r++) {
       const fy = getStr(rows, r, fyCol);
-      const div = getStr(rows, r, divCol);
+      const div = resolveBucketKey(byDiv, getStr(rows, r, divCol));
       const op = getNum(rows, r, opProfCol);
       const inv = getNum(rows, r, invCol);
       const ar = getNum(rows, r, arCol);
@@ -1248,11 +1435,15 @@ ORDER BY effective_load_pct DESC;`;
     horizonSubtitle = 'Exposes periods where accounting profit diverges from cash generation due to inventory or debtor builds';
     horizonPrimaryLabel = 'Operating Profit';
     horizonSecondaryLabel = 'Net Operating Cash';
-    horizonSeries = Array.from(byFy.entries()).map(([xLabel, v]) => ({
-      xLabel,
-      primary: v.op,
-      secondary: v.cfo,
-    }));
+    horizonSeries = capHorizonSeries(
+      Array.from(byFy.entries())
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([xLabel, v]) => ({
+          xLabel,
+          primary: v.op,
+          secondary: v.cfo,
+        })),
+    );
 
     const divList = Array.from(byDiv.entries()).sort((a, b) => b[1].cfo - a[1].cfo);
     const totCfo = divList.reduce((s, [, v]) => s + Math.max(0, v.cfo), 0) || 1;
@@ -1261,18 +1452,20 @@ ORDER BY effective_load_pct DESC;`;
     paretoSubtitle = 'Compares division operating cash against working-capital release or lock-up';
     paretoPrimaryLabel = 'Net Operating Cash';
     paretoSecondaryLabel = 'WC Cash Effect';
-    paretoItems = divList.map(([entity, v]) => {
-      const sh = (Math.max(0, v.cfo) / totCfo) * 100;
-      cum += sh;
-      return {
-        entity,
-        primaryValue: v.cfo,
-        secondaryValue: v.wcSwing,
-        sharePct: sh,
-        cumulativeSharePct: cum,
-        flagLabel: v.wcSwing >= 0 ? `WC +${fmt(v.wcSwing)}` : `WC ${fmt(v.wcSwing)}`,
-      };
-    });
+    paretoItems = capParetoItems(
+      divList.map(([entity, v]) => {
+        const sh = (Math.max(0, v.cfo) / totCfo) * 100;
+        cum += sh;
+        return {
+          entity,
+          primaryValue: v.cfo,
+          secondaryValue: v.wcSwing,
+          sharePct: sh,
+          cumulativeSharePct: cum,
+          flagLabel: v.wcSwing >= 0 ? `WC +${fmt(v.wcSwing)}` : `WC ${fmt(v.wcSwing)}`,
+        };
+      }),
+    );
 
     hypotheses = [
       {
@@ -1295,15 +1488,22 @@ ORDER BY effective_load_pct DESC;`;
       `Align supplier payment cycles (${fmt(ap1, false, true)}) with customer receivable DSO (${fmt(ar1, false, true)}).`,
     ];
 
-    verificationSql = `-- Reproducible Profit-to-Cash Working Capital Bridge (RCA P02)
+    const fySql = fyCol ? sqlId(fyCol, 'fiscal_year') : "'All'";
+    const opSql = opProfCol ? sqlId(opProfCol, 'operating_profit_inr') : '0';
+    const invSql = invCol ? sqlId(invCol, 'inventory_cash_inr') : '0';
+    const arSql = arCol ? sqlId(arCol, 'receivable_cash_inr') : '0';
+    const apSql = apCol ? sqlId(apCol, 'payable_cash_inr') : '0';
+    const taxSql = taxCol ? sqlId(taxCol, 'taxes_paid_inr') : '0';
+    const cfoSql = cfoCol ? sqlId(cfoCol, 'net_operating_cash_inr') : `${opSql} + ${invSql} + ${arSql} + ${apSql} - ${taxSql}`;
+    verificationSql = `-- Reproducible Profit-to-Cash Working Capital Bridge
 SELECT
-  ${fyCol?.name ?? 'fiscal_year'} AS fiscal_year,
-  SUM(${opProfCol?.name ?? 'operating_profit_inr'}) AS operating_profit,
-  SUM(${invCol?.name ?? 'inventory_cash_inr'}) AS inventory_cash_effect,
-  SUM(${arCol?.name ?? 'receivable_cash_inr'}) AS receivable_cash_effect,
-  SUM(${apCol?.name ?? 'payable_cash_inr'}) AS payable_cash_effect,
-  -SUM(${taxCol?.name ?? 'taxes_paid_inr'}) AS taxes_paid,
-  SUM(${cfoCol?.name ?? 'net_operating_cash_inr'}) AS net_operating_cash
+  ${fySql} AS fiscal_year,
+  SUM(${opSql}) AS operating_profit,
+  SUM(${invSql}) AS inventory_cash_effect,
+  SUM(${arSql}) AS receivable_cash_effect,
+  SUM(${apSql}) AS payable_cash_effect,
+  -SUM(${taxSql}) AS taxes_paid,
+  SUM(${cfoSql}) AS net_operating_cash
 FROM cash_bridge_ledger
 GROUP BY 1
 ORDER BY 1;`;
@@ -1321,7 +1521,7 @@ ORDER BY 1;`;
     const statusMap = new Map<string, { books: number; eligible: number }>();
 
     for (let r = 0; r < rows.length; r++) {
-      const sup = getStr(rows, r, supCol);
+      const sup = resolveBucketKey(supMap, getStr(rows, r, supCol));
       const gstin = getStr(rows, r, gstinCol);
       const st = getStr(rows, r, statusCol);
       const bk = getNum(rows, r, booksCol);
@@ -1412,11 +1612,14 @@ ORDER BY 1;`;
     horizonSubtitle = 'Separates clean matched filings from unfiled returns, typos, and blocked credits';
     horizonPrimaryLabel = 'Books Claimed ITC';
     horizonSecondaryLabel = 'Verified Eligible ITC';
-    horizonSeries = Array.from(statusMap.entries()).map(([xLabel, v]) => ({
-      xLabel,
-      primary: v.books,
-      secondary: v.eligible,
-    }));
+    horizonSeries = capHorizonSeries(
+      Array.from(statusMap.entries()).map(([xLabel, v]) => ({
+        xLabel,
+        primary: v.books,
+        secondary: v.eligible,
+      })),
+      false,
+    );
 
     const supRanked = Array.from(supMap.entries()).sort((a, b) => b[1].atRisk - a[1].atRisk || b[1].books - a[1].books);
     const totRisk = supRanked.reduce((s, [, v]) => s + v.books, 0) || 1;
@@ -1459,14 +1662,19 @@ ORDER BY 1;`;
       `Auto-normalize invoice punctuation (slashes/hyphens) so doc-number typos do not trigger false holds.`,
     ];
 
-    verificationSql = `-- Reproducible GSTR-2B vs Purchase Register Audit (RCA P06)
+    const gstinSql = gstinCol ? sqlId(gstinCol, 'supplier_gstin') : "'Unspecified'";
+    const supSql = supCol ? sqlId(supCol, 'supplier_name') : "'All'";
+    const bkSql = booksCol ? sqlId(booksCol, 'books_itc_inr') : '0';
+    const ptSql = portalCol ? sqlId(portalCol, 'portal_itc_inr') : '0';
+    const blkSql = blockedCol ? sqlId(blockedCol, 'blocked_itc_inr') : '0';
+    verificationSql = `-- Reproducible GSTR-2B vs Purchase Register Verification
 SELECT
-  ${gstinCol?.name ?? 'supplier_gstin'} AS supplier_gstin,
-  ${supCol?.name ?? 'supplier_name'} AS supplier_name,
-  SUM(${booksCol?.name ?? 'books_itc_inr'}) AS books_itc,
-  SUM(${portalCol?.name ?? 'portal_itc_inr'}) AS gstr2b_portal_itc,
-  SUM(${blockedCol?.name ?? 'blocked_itc_inr'}) AS blocked_sec17_5,
-  SUM(${booksCol?.name ?? 'books_itc_inr'} - ${portalCol?.name ?? 'portal_itc_inr'} + ${blockedCol?.name ?? 'blocked_itc_inr'}) AS at_risk_itc
+  ${gstinSql} AS supplier_gstin,
+  ${supSql} AS supplier_name,
+  SUM(${bkSql}) AS books_itc,
+  SUM(${ptSql}) AS gstr2b_portal_itc,
+  SUM(${blkSql}) AS blocked_sec17_5,
+  SUM(${bkSql} - ${ptSql} + ${blkSql}) AS at_risk_itc
 FROM ledger_table
 GROUP BY 1, 2
 ORDER BY at_risk_itc DESC;`;
@@ -1484,7 +1692,7 @@ ORDER BY at_risk_itc DESC;`;
     const monMap = new Map<string, { mktCost: number; actCost: number }>();
 
     for (let r = 0; r < rows.length; r++) {
-      const cor = getStr(rows, r, corCol);
+      const cor = resolveBucketKey(corMap, getStr(rows, r, corCol));
       const mon = getStr(rows, r, monCol);
       const fcy = getNum(rows, r, fcyCol);
       const bFx = getNum(rows, r, budCol);
@@ -1575,9 +1783,11 @@ ORDER BY at_risk_itc DESC;`;
     horizonSubtitle = 'Gap between bars and benchmark line represents bank execution spread leakage';
     horizonPrimaryLabel = 'Actual Settled Cost';
     horizonSecondaryLabel = 'Benchmark Mid-Market Cost';
-    horizonSeries = Array.from(monMap.entries())
-      .sort((a, b) => a[0].localeCompare(b[0]))
-      .map(([xLabel, v]) => ({ xLabel, primary: v.actCost, secondary: v.mktCost }));
+    horizonSeries = capHorizonSeries(
+      Array.from(monMap.entries())
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([xLabel, v]) => ({ xLabel, primary: v.actCost, secondary: v.mktCost })),
+    );
 
     const corList = Array.from(corMap.entries()).sort((a, b) => b[1].overrun - a[1].overrun);
     const totOv = corList.reduce((s, [, v]) => s + Math.max(0, v.overrun), 0) || 1;
@@ -1586,18 +1796,20 @@ ORDER BY at_risk_itc DESC;`;
     paretoSubtitle = 'Ranks supplier corridors by total FX cost variance and unhedged dealer markup';
     paretoPrimaryLabel = 'Total FX Overrun';
     paretoSecondaryLabel = 'Execution Spread';
-    paretoItems = corList.map(([entity, v]) => {
-      const sh = (Math.max(0, v.overrun) / totOv) * 100;
-      cum += sh;
-      return {
-        entity,
-        primaryValue: v.overrun,
-        secondaryValue: v.spread,
-        sharePct: sh,
-        cumulativeSharePct: cum,
-        flagLabel: `Spread ${fmt(v.spread)}`,
-      };
-    });
+    paretoItems = capParetoItems(
+      corList.map(([entity, v]) => {
+        const sh = (Math.max(0, v.overrun) / totOv) * 100;
+        cum += sh;
+        return {
+          entity,
+          primaryValue: v.overrun,
+          secondaryValue: v.spread,
+          sharePct: sh,
+          cumulativeSharePct: cum,
+          flagLabel: `Spread ${fmt(v.spread)}`,
+        };
+      }),
+    );
 
     hypotheses = [
       {
@@ -1620,12 +1832,17 @@ ORDER BY at_risk_itc DESC;`;
       `Layer rolling 60% forward hedges on high-volume USD/EUR semiconductor and tooling corridors.`,
     ];
 
-    verificationSql = `-- Reproducible FX Market-vs-Execution Margin Bridge (RCA P16)
+    const corSql = corCol ? sqlId(corCol, 'supplier_corridor') : "'All'";
+    const fcySql = fcyCol ? sqlId(fcyCol, 'foreign_amt') : '0';
+    const mktSql = mktCol ? sqlId(mktCol, 'market_fx') : '0';
+    const budSql = budCol ? sqlId(budCol, 'budget_fx') : '0';
+    const bkdSql = bkdCol ? sqlId(bkdCol, 'booked_fx') : '0';
+    verificationSql = `-- Reproducible FX Market-vs-Execution Margin Bridge
 SELECT
-  ${corCol?.name ?? 'supplier_corridor'} AS corridor,
-  SUM(${fcyCol?.name ?? 'foreign_amt'} * (${mktCol?.name ?? 'market_fx'} - ${budCol?.name ?? 'budget_fx'})) AS market_fx_drift_inr,
-  SUM(${fcyCol?.name ?? 'foreign_amt'} * (${bkdCol?.name ?? 'booked_fx'} - ${mktCol?.name ?? 'market_fx'})) AS execution_spread_inr,
-  SUM(${fcyCol?.name ?? 'foreign_amt'} * (${bkdCol?.name ?? 'booked_fx'} - ${budCol?.name ?? 'budget_fx'})) AS total_fx_variance_inr
+  ${corSql} AS corridor,
+  SUM(${fcySql} * (${mktSql} - ${budSql})) AS market_fx_drift_inr,
+  SUM(${fcySql} * (${bkdSql} - ${mktSql})) AS execution_spread_inr,
+  SUM(${fcySql} * (${bkdSql} - ${budSql})) AS total_fx_variance_inr
 FROM ledger_table
 GROUP BY 1
 ORDER BY total_fx_variance_inr DESC;`;
@@ -1645,7 +1862,7 @@ ORDER BY total_fx_variance_inr DESC;`;
     const monMap = new Map<string, { energyCost: number; demandAndPen: number }>();
 
     for (let r = 0; r < rows.length; r++) {
-      const zn = getStr(rows, r, zoneCol);
+      const zn = resolveBucketKey(zoneMap, getStr(rows, r, zoneCol));
       const mn = getStr(rows, r, monCol);
       const kwh = getNum(rows, r, kwhCol);
       const cKw = getNum(rows, r, contKwCol);
@@ -1736,9 +1953,11 @@ ORDER BY total_fx_variance_inr DESC;`;
     horizonSubtitle = 'Tracks kWh usage cost against non-additive kW demand charges across billing cycles';
     horizonPrimaryLabel = 'Active Energy Charge';
     horizonSecondaryLabel = 'Demand + Peak Penalty';
-    horizonSeries = Array.from(monMap.entries())
-      .sort((a, b) => a[0].localeCompare(b[0]))
-      .map(([xLabel, v]) => ({ xLabel, primary: v.energyCost, secondary: v.demandAndPen }));
+    horizonSeries = capHorizonSeries(
+      Array.from(monMap.entries())
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([xLabel, v]) => ({ xLabel, primary: v.energyCost, secondary: v.demandAndPen })),
+    );
 
     const znList = Array.from(zoneMap.entries()).sort((a, b) => b[1].totalBill - a[1].totalBill);
     const totBillZ = znList.reduce((s, [, v]) => s + v.totalBill, 0) || 1;
@@ -1747,18 +1966,20 @@ ORDER BY total_fx_variance_inr DESC;`;
     paretoSubtitle = 'Identifies heavy feeders triggering 15-minute coincident kW ratchet surcharges';
     paretoPrimaryLabel = 'Total Feeder Cost';
     paretoSecondaryLabel = 'Excess kW Penalty';
-    paretoItems = znList.map(([entity, v]) => {
-      const sh = (v.totalBill / totBillZ) * 100;
-      cum += sh;
-      return {
-        entity,
-        primaryValue: v.totalBill,
-        secondaryValue: v.penalty,
-        sharePct: sh,
-        cumulativeSharePct: cum,
-        flagLabel: v.maxExcessKw > 0 ? `+${Math.round(v.maxExcessKw)} kW breach` : 'Within Contract kW',
-      };
-    });
+    paretoItems = capParetoItems(
+      znList.map(([entity, v]) => {
+        const sh = (v.totalBill / totBillZ) * 100;
+        cum += sh;
+        return {
+          entity,
+          primaryValue: v.totalBill,
+          secondaryValue: v.penalty,
+          sharePct: sh,
+          cumulativeSharePct: cum,
+          flagLabel: v.maxExcessKw > 0 ? `+${Math.round(v.maxExcessKw)} kW breach` : 'Within Contract kW',
+        };
+      }),
+    );
 
     hypotheses = [
       {
@@ -1781,14 +2002,20 @@ ORDER BY total_fx_variance_inr DESC;`;
       `Install automated kW load-shedding alert at 92% of sanctioned contract kW.`,
     ];
 
-    verificationSql = `-- Reproducible Peak kW Demand vs kWh Energy Audit (RCA P24)
+    const znSql = zoneCol ? sqlId(zoneCol, 'feeder_zone') : "'All'";
+    const kwhSql = kwhCol ? sqlId(kwhCol, 'energy_kwh') : '0';
+    const pkSql = peakKwCol ? sqlId(peakKwCol, 'peak_kw') : '0';
+    const ctSql = contKwCol ? sqlId(contKwCol, 'contract_kw') : '0';
+    const enSql = enChgCol ? sqlId(enChgCol, 'energy_charge_inr') : '0';
+    const penSql = penCol ? sqlId(penCol, 'excess_kw_penalty_inr') : '0';
+    verificationSql = `-- Reproducible Peak kW Demand vs kWh Energy Verification
 SELECT
-  ${zoneCol?.name ?? 'feeder_zone'} AS feeder_zone,
-  SUM(${kwhCol?.name ?? 'energy_kwh'}) AS total_kwh,
-  MAX(${peakKwCol?.name ?? 'peak_kw'}) AS max_recorded_kw,
-  MAX(${peakKwCol?.name ?? 'peak_kw'} - ${contKwCol?.name ?? 'contract_kw'}) AS max_breach_kw,
-  SUM(${enChgCol?.name ?? 'energy_charge_inr'}) AS energy_charge_inr,
-  SUM(${penCol?.name ?? 'excess_kw_penalty_inr'}) AS excess_kw_penalty_inr
+  ${znSql} AS feeder_zone,
+  SUM(${kwhSql}) AS total_kwh,
+  MAX(${pkSql}) AS max_recorded_kw,
+  MAX(${pkSql} - ${ctSql}) AS max_breach_kw,
+  SUM(${enSql}) AS energy_charge_inr,
+  SUM(${penSql}) AS excess_kw_penalty_inr
 FROM ledger_table
 GROUP BY 1
 ORDER BY excess_kw_penalty_inr DESC;`;
@@ -1824,8 +2051,8 @@ ORDER BY excess_kw_penalty_inr DESC;`;
 
     for (let r = 0; r < rows.length; r++) {
       const day = getStr(rows, r, dayCol);
-      const branch = getStr(rows, r, branchCol);
-      const cat = getStr(rows, r, catCol);
+      const branch = resolveBucketKey(byBranch, getStr(rows, r, branchCol));
+      const cat = resolveBucketKey(byCategory, getStr(rows, r, catCol));
       const inf = Math.max(0, getNum(rows, r, inflowCol));
       const out = Math.max(0, getNum(rows, r, outflowCol));
       const net = netCol ? getNum(rows, r, netCol) : inf - out;
@@ -1904,7 +2131,7 @@ ORDER BY excess_kw_penalty_inr DESC;`;
         deltaLabel: isContiguousBalance ? `Usable ${fmt(usableClosing)}` : 'Branch slice net movement',
         sentiment: closingCash >= targetBuffer ? 'positive' : 'negative',
         formulaNote: isContiguousBalance
-          ? 'LAST_SNAPSHOT(closing_cash_inr) — never summed across dates'
+          ? 'Closing snapshot balance (closing_cash_inr) — never summed across dates'
           : 'SUM(inflow_inr) − SUM(outflow_inr)',
       },
       {
@@ -1954,11 +2181,11 @@ ORDER BY excess_kw_penalty_inr DESC;`;
     ];
 
     horizonTitle = 'End-of-Day Closing vs Usable Cash Against Buffer';
-    horizonSubtitle = 'Daily LAST_SNAPSHOT cash trajectory showing where payroll & GST payouts squeeze usable cash';
+    horizonSubtitle = 'Daily closing snapshot cash trajectory showing where payroll & GST payouts squeeze usable cash';
     horizonPrimaryLabel = 'Closing Cash (EOD)';
     horizonSecondaryLabel = 'Usable Cash (Less Reserve)';
     horizonThresholdLabel = targetBuffer > 0 ? `Min Buffer (${fmt(targetBuffer)})` : undefined;
-    horizonSeries =
+    horizonSeries = capHorizonSeries(
       dateEntries.length > 0
         ? dateEntries.map(([xLabel, snap]) => ({
             xLabel,
@@ -1970,7 +2197,8 @@ ORDER BY excess_kw_penalty_inr DESC;`;
             xLabel,
             primary: v.inflow,
             secondary: v.outflow,
-          }));
+          })),
+    );
 
     const catRanked = Array.from(byCategory.entries())
       .filter(([, v]) => v.outflow > 0)
@@ -1981,18 +2209,20 @@ ORDER BY excess_kw_penalty_inr DESC;`;
     paretoSubtitle = 'Ranks cash expense categories by total payout share to highlight peak cash drains';
     paretoPrimaryLabel = 'Cash Outflow';
     paretoSecondaryLabel = 'Net Category Flow';
-    paretoItems = catRanked.map(([entity, v]) => {
-      const sh = (v.outflow / totOutPareto) * 100;
-      cum += sh;
-      return {
-        entity,
-        primaryValue: v.outflow,
-        secondaryValue: v.net,
-        sharePct: sh,
-        cumulativeSharePct: cum,
-        flagLabel: `${sh.toFixed(1)}% of spend`,
-      };
-    });
+    paretoItems = capParetoItems(
+      catRanked.map(([entity, v]) => {
+        const sh = (v.outflow / totOutPareto) * 100;
+        cum += sh;
+        return {
+          entity,
+          primaryValue: v.outflow,
+          secondaryValue: v.net,
+          sharePct: sh,
+          cumulativeSharePct: cum,
+          flagLabel: `${sh.toFixed(1)}% of spend`,
+        };
+      }),
+    );
 
     hypotheses = [
       {
@@ -2017,25 +2247,32 @@ ORDER BY excess_kw_penalty_inr DESC;`;
       `Keep closing cash read as a point-in-time snapshot (${fmt(closingCash)}) rather than summing daily balances.`,
     ];
 
-    verificationSql = `-- Reproducible Multi-Branch Cashflow & Daily Closing Snapshot (RCA P01)
+    const daySql = dayCol ? sqlId(dayCol, 'cash_date') : "'All'";
+    const infSql = inflowCol ? sqlId(inflowCol, 'inflow_inr') : '0';
+    const outSql = outflowCol ? sqlId(outflowCol, 'outflow_inr') : '0';
+    const netSql = netCol ? sqlId(netCol, 'net_cash_flow_inr') : `${infSql} - ${outSql}`;
+    const closingSelectSql = closingCol
+      ? `,\n  MIN(${sqlId(closingCol, 'closing_cash_inr')}${reservedCol ? ` - ${sqlId(reservedCol, 'reserved_inr')}` : ''}) AS min_eod_usable_cash`
+      : '';
+    verificationSql = `-- Reproducible Multi-Branch Cashflow & Daily Closing Snapshot
 SELECT
-  ${dayCol?.name ?? 'cash_date'} AS cash_date,
-  SUM(${inflowCol?.name ?? 'inflow_inr'}) AS total_inflow,
-  SUM(${outflowCol?.name ?? 'outflow_inr'}) AS total_outflow,
-  SUM(${netCol?.name ?? 'net_cash_flow_inr'}) AS net_cash_flow,
-  MIN(${closingCol?.name ?? 'closing_cash_inr'} - ${reservedCol?.name ?? 'reserved_inr'}) AS min_eod_usable_cash
+  ${daySql} AS cash_date,
+  SUM(${infSql}) AS total_inflow,
+  SUM(${outSql}) AS total_outflow,
+  SUM(${netSql}) AS net_cash_flow${closingSelectSql}
 FROM cashflow_ledger
 GROUP BY 1
 ORDER BY 1;`;
   } else {
-    // Universal Deterministic Business & Operational Solver (handles P08, P10, P18, Playbook O3, and arbitrary user files)
-    const flowMeasures = profile.columns.filter(
+    // Universal Deterministic Business & Operational Solver (handles inventory, cashflow, channel yield, and arbitrary user files)
+    const validCols = profile.columns.filter((c) => c.validCount > 0);
+    const flowMeasures = validCols.filter(
       (c) => c.functionalRole === 'Additive Flow Measure' && c.storageCode !== 'B',
     );
-    const stockMeasures = profile.columns.filter(
+    const stockMeasures = validCols.filter(
       (c) => c.functionalRole === 'Non-Additive Stock Balance',
     );
-    const rateMeasures = profile.columns.filter(
+    const rateMeasures = validCols.filter(
       (c) => c.functionalRole === 'Ratio / Percentage' || c.functionalRole === 'Unit Price / Rate',
     );
 
@@ -2044,7 +2281,7 @@ ORDER BY 1;`;
       flowMeasures[0] ??
       stockMeasures[0] ??
       rateMeasures[0] ??
-      profile.columns.find((c) => c.isNumeric);
+      validCols.find((c) => c.isNumeric);
 
     const secondaryMeasure =
       flowMeasures.find((c) => c.index !== primaryMeasure?.index && c.storageCode === 'M') ??
@@ -2052,48 +2289,74 @@ ORDER BY 1;`;
       stockMeasures.find((c) => c.index !== primaryMeasure?.index) ??
       rateMeasures.find((c) => c.index !== primaryMeasure?.index);
 
-    const timeCol = profile.columns.find((c) => c.functionalRole === 'Time Anchor');
+    const timeCol = validCols.find((c) => c.functionalRole === 'Time Anchor');
     const dimCol =
-      profile.columns.find((c) => c.functionalRole === 'Categorical Dimension') ??
-      profile.columns.find((c) => c.functionalRole === 'Foreign / Hierarchy Key') ??
-      timeCol;
+      validCols.find((c) => c.functionalRole === 'Categorical Dimension') ??
+      validCols.find((c) => c.functionalRole === 'Foreign / Hierarchy Key') ??
+      timeCol ??
+      validCols.find((c) => !c.isNumeric) ??
+      validCols[0];
 
     const isPrimaryStock = Boolean(primaryMeasure?.isCumulativeOrStock);
     const isPrimaryRatio = Boolean(primaryMeasure?.requiresWeightedAggregation && !isPrimaryStock);
+    const primaryMeasureCurrency: CurrencyDetected =
+      primaryMeasure?.storageCode === 'M'
+        ? primaryMeasure.currency !== 'NONE' && currencyOverride === 'AUTO'
+          ? primaryMeasure.currency
+          : currency
+        : 'NONE';
+    bridgeCurrency = primaryMeasureCurrency;
+    horizonCurrency = primaryMeasureCurrency;
+    paretoCurrency = primaryMeasureCurrency;
+    const fmtMeasure = (val: number, col?: ColumnProfile, signed = false) => {
+      const ratio = Boolean(col?.requiresWeightedAggregation && col?.storageCode === 'R');
+      const colCurrency: CurrencyDetected =
+        ratio || col?.storageCode !== 'M' ? 'NONE' : currency;
+      return formatMetricValue(val, {
+        currency: colCurrency,
+        system: numberSystem,
+        isRatio: ratio,
+        signed,
+      });
+    };
+
+    const sumCol = (col?: ColumnProfile): number => {
+      if (!col || rows.length === 0) return 0;
+      let total = 0;
+      for (let r = 0; r < rows.length; r++) {
+        total += getNum(rows, r, col);
+      }
+      return total;
+    };
 
     // Compute exact measure aggregates respecting storage rules
     let primaryAgg = 0;
     let secondaryAgg = 0;
 
-    if (primaryMeasure) {
+    if (primaryMeasure && rows.length > 0) {
       if (isPrimaryStock) {
-        // Last snapshot rather than invalid row sum!
         primaryAgg = getNum(rows, rows.length - 1, primaryMeasure);
       } else if (isPrimaryRatio) {
-        primaryAgg =
-          rows.reduce((acc, _, r) => acc + getNum(rows, r, primaryMeasure), 0) /
-          Math.max(1, rows.length);
+        primaryAgg = sumCol(primaryMeasure) / rows.length;
       } else {
-        primaryAgg = rows.reduce((acc, _, r) => acc + getNum(rows, r, primaryMeasure), 0);
+        primaryAgg = sumCol(primaryMeasure);
       }
     }
 
-    if (secondaryMeasure) {
+    if (secondaryMeasure && rows.length > 0) {
       if (secondaryMeasure.isCumulativeOrStock) {
         secondaryAgg = getNum(rows, rows.length - 1, secondaryMeasure);
       } else if (secondaryMeasure.requiresWeightedAggregation) {
-        secondaryAgg =
-          rows.reduce((acc, _, r) => acc + getNum(rows, r, secondaryMeasure), 0) /
-          Math.max(1, rows.length);
+        secondaryAgg = sumCol(secondaryMeasure) / rows.length;
       } else {
-        secondaryAgg = rows.reduce((acc, _, r) => acc + getNum(rows, r, secondaryMeasure), 0);
+        secondaryAgg = sumCol(secondaryMeasure);
       }
     }
 
     // Group by dimension for Pareto & variance bridge
     const dimTotals = new Map<string, { p: number; s: number; count: number }>();
     for (let r = 0; r < rows.length; r++) {
-      const key = getStr(rows, r, dimCol);
+      const key = resolveBucketKey(dimTotals, getStr(rows, r, dimCol));
       const pv = getNum(rows, r, primaryMeasure);
       const sv = getNum(rows, r, secondaryMeasure);
       const rec = dimTotals.get(key) ?? { p: 0, s: 0, count: 0 };
@@ -2117,14 +2380,18 @@ ORDER BY 1;`;
     const topTwoShare =
       sortedDims.slice(0, 2).reduce((s, d) => s + Math.abs(d.pVal), 0) / absSum;
 
-    headlineFinding = `${primaryProblem.atlasCode}: ${primaryMeasure?.name ?? 'Primary metric'} stands at ${fmt(primaryAgg, isPrimaryRatio)}, with top driver [${topDriver?.entity ?? 'Primary'}] accounting for ${fmt(topDriver ? Math.abs(topDriver.pVal) / absSum : 0, true)} of ledger magnitude.`;
+    headlineFinding = `${primaryProblem.atlasCode}: ${primaryMeasure?.name ?? 'Primary metric'} stands at ${fmtMeasure(primaryAgg, primaryMeasure)}, with top driver [${topDriver?.entity ?? 'Primary'}] accounting for ${fmt(topDriver ? Math.abs(topDriver.pVal) / absSum : 0, true)} of ledger magnitude.`;
     executiveSummary = `${primaryProblem.businessScenario} Deterministic profiling across ${rows.length.toLocaleString()} rows and ${profile.columnCount} columns enforced ${profile.guardrails.length} grain & aggregation guardrails (top-2 concentration: ${fmt(topTwoShare, true)}).`;
+
+    const primaryRuleLabel = primaryMeasure
+      ? AGGREGATION_RULE_LABELS[primaryMeasure.aggregationRule]
+      : 'Row Count';
 
     kpis = [
       {
         id: 'primary_kpi',
-        label: primaryMeasure ? `${primaryMeasure.name} (${primaryMeasure.aggregationRule})` : 'Ledger Row Volume',
-        formattedValue: primaryMeasure ? fmt(primaryAgg, isPrimaryRatio) : rows.length.toLocaleString(),
+        label: primaryMeasure ? `${primaryMeasure.name} (${primaryRuleLabel})` : 'Ledger Row Volume',
+        formattedValue: primaryMeasure ? fmtMeasure(primaryAgg, primaryMeasure) : rows.length.toLocaleString(),
         rawValue: primaryAgg,
         unitHint: `${primaryMeasure?.storageCode ?? 'N'} · ${primaryMeasure?.numericBehavior ?? 'Count'}`,
         deltaLabel: isPrimaryStock ? 'Closing snapshot preserved' : `Across ${rows.length.toLocaleString()} records`,
@@ -2135,11 +2402,11 @@ ORDER BY 1;`;
         id: 'secondary_kpi',
         label: secondaryMeasure ? `${secondaryMeasure.name}` : 'Distinct Entities',
         formattedValue: secondaryMeasure
-          ? fmt(secondaryAgg, secondaryMeasure.requiresWeightedAggregation)
+          ? fmtMeasure(secondaryAgg, secondaryMeasure)
           : (dimCol?.distinctCount ?? rows.length).toLocaleString(),
         rawValue: secondaryAgg,
         unitHint: secondaryMeasure ? `${secondaryMeasure.storageCode} · ${secondaryMeasure.sqlType}` : 'Dimension cardinality',
-        deltaLabel: secondaryMeasure ? `Mean ${fmt(secondaryMeasure.mean, secondaryMeasure.requiresWeightedAggregation)}` : 'Grouped cleanly',
+        deltaLabel: secondaryMeasure ? `Mean ${fmtMeasure(secondaryMeasure.mean, secondaryMeasure)}` : 'Grouped cleanly',
         sentiment: 'neutral',
         formulaNote: secondaryMeasure?.guardrailNote ?? 'Distinct entity count',
       },
@@ -2159,28 +2426,65 @@ ORDER BY 1;`;
         formattedValue: `${primaryMeasure?.outlierCount ?? 0} outliers`,
         rawValue: primaryMeasure?.outlierCount ?? 0,
         unitHint: `Skewness ${(primaryMeasure?.skewness ?? 0).toFixed(2)}`,
-        deltaLabel: `IQR ${fmt(primaryMeasure?.iqr ?? 0, isPrimaryRatio)}`,
+        deltaLabel: `IQR ${fmtMeasure(primaryMeasure?.iqr ?? 0, primaryMeasure)}`,
         sentiment: (primaryMeasure?.outlierCount ?? 0) > 0 ? 'warning' : 'positive',
         formulaNote: '1.5 × IQR Tukey fence anomaly detection',
       },
     ];
 
     // Build deterministic contribution or multi-measure waterfall bridge
-    if (flowMeasures.length >= 3 && !isPrimaryStock) {
-      // Multi-column financial P&L / Cash / Yield bridge across additive flow columns
-      const mCols = flowMeasures.slice(0, 5);
+    // Keep same-unit additive flows only (never mix Q/N units into a monetary bridge) and exclude derived net/total columns
+    const unitScopedFlows = primaryMeasure
+      ? flowMeasures.filter((c) => c.storageCode === primaryMeasure.storageCode)
+      : flowMeasures;
+    const DEDUCTION_FLOW_RE =
+      /(cost|cogs|fee|commission|discount|rebate|tax|churn|loss|dispute|blocked|outflow|refund|cancel|held|reserved|expense|payout|debit)/;
+    const DERIVED_NET_RE =
+      /(^|_)(net_cash|net_flow|net_cash_flow|net_profit|net_income|net_margin|gross_profit|gross_margin|ebitda|ebit|operating_profit|total_cost|total_expense|total_revenue|total_sales|net_amount|net_total|net_balance|grand_total|subtotal|variance|delta|diff)($|_)/;
+
+    const candidateFlowSums = unitScopedFlows
+      .filter((c) => !DERIVED_NET_RE.test(c.normalizedName))
+      .map((col) => ({ col, sum: sumCol(col) }));
+
+    // Also drop any column whose total algebraically equals A + B or A - B of earlier columns (prevents double-counting residuals)
+    const componentFlows: { col: ColumnProfile; sum: number }[] = [];
+    for (const item of candidateFlowSums) {
+      let isDerivedCombination = false;
+      for (let a = 0; a < componentFlows.length && !isDerivedCombination; a++) {
+        for (let b = a + 1; b < componentFlows.length; b++) {
+          const sa = componentFlows[a].sum;
+          const sb = componentFlows[b].sum;
+          const tol = Math.max(1e-3, Math.max(Math.abs(sa), Math.abs(sb)) * 1e-4);
+          if (
+            Math.abs(item.sum - (sa + sb)) <= tol ||
+            Math.abs(item.sum - (sa - sb)) <= tol ||
+            Math.abs(item.sum - (sb - sa)) <= tol
+          ) {
+            isDerivedCombination = true;
+            break;
+          }
+        }
+      }
+      if (!isDerivedCombination) {
+        componentFlows.push(item);
+      }
+    }
+
+    const hasPairedInOut =
+      componentFlows.length === 2 &&
+      DEDUCTION_FLOW_RE.test(componentFlows[1].col.normalizedName) &&
+      !DEDUCTION_FLOW_RE.test(componentFlows[0].col.normalizedName);
+
+    if ((componentFlows.length >= 3 || hasPairedInOut) && !isPrimaryStock) {
+      // Multi-column financial P&L / Cash / Yield bridge across non-derived same-unit flow columns
+      const mCols = componentFlows.slice(0, 5);
       let running = 0;
       bridgeTitle = `${dataset.name} — Multi-Component Ledger Bridge`;
-      bridgeSubtitle = `Additive flow decomposition across [${mCols.map((m) => m.name).join(' → ')}]`;
-      bridgeSteps = mCols.map((mc, idx) => {
-        const colSum = rows.reduce((acc, _, r) => acc + getNum(rows, r, mc), 0);
+      bridgeSubtitle = `Additive flow decomposition across [${mCols.map((m) => m.col.name).join(' → ')}]`;
+      bridgeSteps = mCols.map(({ col: mc, sum: colSum }, idx) => {
         // Heuristic sign: cost/fee/discount/churn/loss/outflow/blocked columns subtract when positive
         const isDeduction =
-          idx > 0 &&
-          colSum > 0 &&
-          /(cost|cogs|fee|commission|discount|rebate|tax|churn|loss|dispute|blocked|outflow|refund|cancel|held|reserved)/.test(
-            mc.normalizedName,
-          );
+          idx > 0 && colSum > 0 && DEDUCTION_FLOW_RE.test(mc.normalizedName);
         const signedVal = isDeduction ? -colSum : colSum;
         running = idx === 0 ? colSum : running + signedVal;
         return {
@@ -2188,7 +2492,7 @@ ORDER BY 1;`;
           value: idx === 0 ? colSum : signedVal,
           runningTotal: running,
           stepType: idx === 0 ? 'anchor' : signedVal >= 0 ? 'positive' : 'negative',
-          detail: `${mc.storageCode} · ${mc.aggregationRule}`,
+          detail: `${mc.storageCode} · ${AGGREGATION_RULE_LABELS[mc.aggregationRule]}`,
         };
       });
       bridgeSteps.push({
@@ -2238,7 +2542,7 @@ ORDER BY 1;`;
     const horizonAnchor = timeCol ?? dimCol;
     const hMap = new Map<string, { p: number; s: number; n: number }>();
     for (let r = 0; r < rows.length; r++) {
-      const k = getStr(rows, r, horizonAnchor);
+      const k = resolveBucketKey(hMap, getStr(rows, r, horizonAnchor));
       const pv = getNum(rows, r, primaryMeasure);
       const sv = getNum(rows, r, secondaryMeasure);
       const cur = hMap.get(k) ?? { p: 0, s: 0, n: 0 };
@@ -2250,18 +2554,21 @@ ORDER BY 1;`;
     const hEntries = Array.from(hMap.entries());
     if (timeCol) hEntries.sort((a, b) => a[0].localeCompare(b[0]));
     horizonTitle = `${primaryMeasure?.name ?? 'Primary'} vs ${secondaryMeasure?.name ?? 'Record Count'} Horizon`;
-    horizonSubtitle = `Grouped along ${horizonAnchor?.name ?? 'sequence'} respecting ${primaryMeasure?.aggregationRule ?? 'SUM'} rule`;
+    horizonSubtitle = `Grouped along ${horizonAnchor?.name ?? 'sequence'} respecting ${primaryRuleLabel} rule`;
     horizonPrimaryLabel = primaryMeasure?.name ?? 'Primary';
     horizonSecondaryLabel = secondaryMeasure?.name ?? 'Row Count';
-    horizonSeries = hEntries.slice(0, 18).map(([xLabel, v]) => ({
-      xLabel,
-      primary: isPrimaryRatio ? v.p / Math.max(1, v.n) : v.p,
-      secondary: secondaryMeasure
-        ? secondaryMeasure.requiresWeightedAggregation
-          ? v.s / Math.max(1, v.n)
-          : v.s
-        : v.n,
-    }));
+    horizonSeries = capHorizonSeries(
+      hEntries.map(([xLabel, v]) => ({
+        xLabel,
+        primary: isPrimaryRatio ? v.p / Math.max(1, v.n) : v.p,
+        secondary: secondaryMeasure
+          ? secondaryMeasure.requiresWeightedAggregation
+            ? v.s / Math.max(1, v.n)
+            : v.s
+          : v.n,
+      })),
+      Boolean(timeCol),
+    );
 
     // Pareto items
     let cum = 0;
@@ -2269,18 +2576,20 @@ ORDER BY 1;`;
     paretoSubtitle = `Cumulative share curve & secondary comparison (${secondaryMeasure?.name ?? 'Record Count'})`;
     paretoPrimaryLabel = primaryMeasure?.name ?? 'Primary Value';
     paretoSecondaryLabel = secondaryMeasure?.name ?? 'Count';
-    paretoItems = sortedDims.slice(0, 10).map((d) => {
-      const sh = (Math.abs(d.pVal) / absSum) * 100;
-      cum += sh;
-      return {
-        entity: d.entity,
-        primaryValue: d.pVal,
-        secondaryValue: secondaryMeasure ? d.sVal : d.count,
-        sharePct: sh,
-        cumulativeSharePct: cum,
-        flagLabel: `${d.count} rows`,
-      };
-    });
+    paretoItems = capParetoItems(
+      sortedDims.map((d) => {
+        const sh = (Math.abs(d.pVal) / absSum) * 100;
+        cum += sh;
+        return {
+          entity: d.entity,
+          primaryValue: d.pVal,
+          secondaryValue: secondaryMeasure ? d.sVal : d.count,
+          sharePct: sh,
+          cumulativeSharePct: cum,
+          flagLabel: `${d.count} rows`,
+        };
+      }),
+    );
 
     hypotheses = [
       {
@@ -2293,7 +2602,7 @@ ORDER BY 1;`;
         hypothesis: `Tail outliers skew unweighted averages relative to the median`,
         evidenceMetric: `${primaryMeasure?.outlierCount ?? 0} Tukey outliers (skew ${(primaryMeasure?.skewness ?? 0).toFixed(2)})`,
         verdict: Math.abs(primaryMeasure?.skewness ?? 0) > 0.85 ? 'Confirmed Driver' : 'Ruled Out',
-        explanation: `Mean is ${fmt(primaryMeasure?.mean ?? 0, isPrimaryRatio)} vs Median ${fmt(primaryMeasure?.median ?? 0, isPrimaryRatio)}.`,
+        explanation: `Mean is ${fmtMeasure(primaryMeasure?.mean ?? 0, primaryMeasure)} vs Median ${fmtMeasure(primaryMeasure?.median ?? 0, primaryMeasure)}.`,
       },
       {
         hypothesis: `Non-additive stock or rate columns require snapshot/weighted protection`,
@@ -2306,21 +2615,39 @@ ORDER BY 1;`;
     recommendedActions = [
       `Focus operational review on [${topDriver?.entity ?? 'Top Segment'}] and #2 [${sortedDims[1]?.entity ?? 'Runner-up'}] representing ${fmt(topTwoShare, true)} of impact.`,
       `Inspect the ${primaryMeasure?.outlierCount ?? 0} flagged IQR outlier rows in the Live Ledger tab before finalizing budgets.`,
-      `Enforce ${primaryProblem.atlasCode} grain rules (${primaryMeasure?.aggregationRule ?? 'SUM'}) across downstream BI pipelines.`,
+      `Enforce ${primaryProblem.atlasCode} grain rules (${primaryRuleLabel}) across downstream BI pipelines.`,
     ];
 
+    const dimSql = dimCol ? sqlId(dimCol, 'segment') : "'All'";
+    const primaryAggSql = primaryMeasure
+      ? isPrimaryStock
+        ? `MAX(${sqlId(primaryMeasure, 'balance')})`
+        : isPrimaryRatio
+          ? `AVG(${sqlId(primaryMeasure, 'rate')})`
+          : `SUM(${sqlId(primaryMeasure, 'amount')})`
+      : 'COUNT(*)';
+    const secondaryAggSql = secondaryMeasure
+      ? `,\n  ${secondaryMeasure.isCumulativeOrStock ? `MAX(${sqlId(secondaryMeasure, 'secondary')})` : secondaryMeasure.requiresWeightedAggregation ? `AVG(${sqlId(secondaryMeasure, 'secondary')})` : `SUM(${sqlId(secondaryMeasure, 'secondary')})`} AS secondary_metric`
+      : '';
     verificationSql = `-- Reproducible Deterministic Ledger Rollup (${primaryProblem.atlasCode})
 SELECT
-  ${dimCol?.name ?? 'segment'} AS dimension_key,
+  ${dimSql} AS dimension_key,
   COUNT(*) AS row_count,
-  ${isPrimaryStock ? `MAX(${primaryMeasure?.name ?? 'balance'})` : isPrimaryRatio ? `AVG(${primaryMeasure?.name ?? 'rate'})` : `SUM(${primaryMeasure?.name ?? 'amount'})`} AS primary_metric${secondaryMeasure ? `,\n  ${secondaryMeasure.isCumulativeOrStock ? `MAX(${secondaryMeasure.name})` : secondaryMeasure.requiresWeightedAggregation ? `AVG(${secondaryMeasure.name})` : `SUM(${secondaryMeasure.name})`} AS secondary_metric` : ''}
+  ${primaryAggSql} AS primary_metric${secondaryAggSql}
 FROM uploaded_dataset
 GROUP BY 1
 ORDER BY ABS(primary_metric) DESC;`;
   }
 
   // Construct 3D Spatial Topology deterministically from the 2 best orthogonal axes + primary metric!
-  const spatial3D = build3DSpatialSpec(rows, profile, currency, numberSystem);
+  const spatial3D = build3DSpatialSpec(
+    rows,
+    profile,
+    currency,
+    numberSystem,
+    dataset.numericColumnsCache,
+    filteredRowIndices,
+  );
 
   // Compute deterministic layoutArchetype from structural + statistical topology hash
   // so tweaking dataset values or columns genuinely shifts visual architecture!
@@ -2347,17 +2674,20 @@ ORDER BY ABS(primary_metric) DESC;`;
     kpis,
     bridgeTitle,
     bridgeSubtitle,
+    bridgeCurrency,
     bridgeSteps,
     horizonTitle,
     horizonSubtitle,
     horizonPrimaryLabel,
     horizonSecondaryLabel,
     horizonThresholdLabel,
+    horizonCurrency,
     horizonSeries,
     paretoTitle,
     paretoSubtitle,
     paretoPrimaryLabel,
     paretoSecondaryLabel,
+    paretoCurrency,
     paretoItems,
     spatial3D,
     hypotheses,
@@ -2376,45 +2706,93 @@ function build3DSpatialSpec(
   profile: DatasetProfile,
   currency: CurrencyDetected,
   system: NumberFormatSystem,
+  numericCache?: Map<number, Float64Array>,
+  origIndices?: number[] | null,
 ): Spatial3DSpec {
-  const dimCandidates = profile.columns.filter(
+  const validCols = profile.columns.filter((c) => c.validCount > 0);
+  if (validCols.length === 0 || rows.length === 0) {
+    return {
+      mode: 'terrain-bars',
+      title: '3D Multivariate Ledger Topology',
+      subtitle: 'Interactive Three.js spatial matrix — upload non-empty tabular records to plot',
+      xAxisLabel: 'Dimension X',
+      yAxisLabel: 'Magnitude',
+      zAxisLabel: 'Dimension Z',
+      xCategories: [],
+      zCategories: [],
+      points: [],
+    };
+  }
+
+  const getNum = (_r: string[][], rowIdx: number, col?: ColumnProfile) =>
+    readNum(rows, rowIdx, col, numericCache, origIndices);
+
+  const primaryDimCandidates = validCols.filter(
     (c) =>
       (c.functionalRole === 'Categorical Dimension' ||
         c.functionalRole === 'Time Anchor' ||
         c.functionalRole === 'Foreign / Hierarchy Key') &&
       c.distinctCount >= 2,
   );
+  const secondaryDimCandidates = validCols.filter(
+    (c) =>
+      c.functionalRole === 'Primary / Entity Key' && c.distinctCount >= 2,
+  );
+  const dimCandidates = [...primaryDimCandidates, ...secondaryDimCandidates];
 
-  const xCol = dimCandidates[0] ?? profile.columns[0];
+  const xCol =
+    dimCandidates[0] ??
+    validCols.find((c) => !c.isNumeric) ??
+    validCols[0];
+
+  const numCols = validCols.filter((c) => c.isNumeric && c.storageCode !== 'B');
+  const yCol =
+    numCols.find((c) => c.functionalRole === 'Additive Flow Measure' && c.storageCode === 'M' && c.index !== xCol?.index) ??
+    numCols.find((c) => c.storageCode === 'M' && !c.isCumulativeOrStock && c.index !== xCol?.index) ??
+    numCols.find((c) => c.index !== xCol?.index) ??
+    numCols[0] ??
+    validCols.find((c) => c.isNumeric);
+
   const zCol =
+    dimCandidates.find((c) => c.index !== xCol?.index && c.index !== yCol?.index && c.distinctCount <= 12) ??
+    dimCandidates.find((c) => c.index !== xCol?.index && c.index !== yCol?.index) ??
     dimCandidates.find((c) => c.index !== xCol?.index && c.distinctCount <= 12) ??
-    dimCandidates[1] ??
+    dimCandidates.find((c) => c.index !== xCol?.index) ??
+    validCols.find((c) => c.index !== xCol?.index && c.index !== yCol?.index && c.distinctCount >= 2) ??
     xCol;
 
-  const numCols = profile.columns.filter((c) => c.isNumeric && c.storageCode !== 'B');
-  const yCol =
-    numCols.find((c) => c.functionalRole === 'Additive Flow Measure' && c.storageCode === 'M') ??
-    numCols.find((c) => c.storageCode === 'M' && !c.isCumulativeOrStock) ??
-    numCols[0] ??
-    profile.columns.find((c) => c.isNumeric);
-  const secCol = numCols.find((c) => c.index !== yCol?.index) ?? yCol;
+  const secCol =
+    numCols.find((c) => c.index !== yCol?.index && c.index !== xCol?.index) ??
+    numCols.find((c) => c.index !== yCol?.index) ??
+    yCol;
 
-  const xValues = Array.from(
-    new Set(rows.map((_, r) => getStr(rows, r, xCol))),
-  ).slice(0, 7);
-  const zValues =
-    zCol && zCol.index !== xCol?.index
-      ? Array.from(new Set(rows.map((_, r) => getStr(rows, r, zCol)))).slice(0, 6)
-      : ['Primary Measure', secCol?.name ?? 'Secondary'];
+  const hasDistinctZ = Boolean(zCol && zCol.index !== xCol?.index);
+  const xSet = new Set<string>();
+  const zSet = new Set<string>();
+  for (let r = 0; r < rows.length; r++) {
+    if (xSet.size < 7) xSet.add(getStr(rows, r, xCol));
+    if (hasDistinctZ && zSet.size < 6) zSet.add(getStr(rows, r, zCol));
+    if (xSet.size >= 7 && (!hasDistinctZ || zSet.size >= 6)) break;
+  }
+  const xValues = Array.from(xSet);
+  const zValues = hasDistinctZ
+    ? Array.from(zSet)
+    : ['Primary Measure', secCol?.name ?? 'Secondary'];
+
+  const xAllow = new Set(xValues);
+  const zAllow = new Set(zValues);
+  const yCurrency: CurrencyDetected = yCol?.storageCode === 'M' ? currency : 'NONE';
+  const secCurrency: CurrencyDetected = secCol?.storageCode === 'M' ? currency : 'NONE';
 
   const points: Spatial3DPPoint[] = [];
 
-  if (zCol && zCol.index !== xCol?.index) {
+  if (hasDistinctZ) {
     const cellMap = new Map<string, { y: number; s: number; n: number }>();
     for (let r = 0; r < rows.length; r++) {
       const xv = getStr(rows, r, xCol);
+      if (!xAllow.has(xv)) continue;
       const zv = getStr(rows, r, zCol);
-      if (!xValues.includes(xv) || !zValues.includes(zv)) continue;
+      if (!zAllow.has(zv)) continue;
       const key = `${xv}\u001F${zv}`;
       const yv = getNum(rows, r, yCol);
       const sv = getNum(rows, r, secCol);
@@ -2469,7 +2847,7 @@ function build3DSpatialSpec(
           colorTone: tone,
           tooltipTitle: `${xLabel} × ${zLabel}`,
           tooltipMetric: `${yCol?.name ?? 'Value'}: ${formatMetricValue(rawY, {
-            currency: yCol?.storageCode === 'M' ? currency : 'NONE',
+            currency: yCurrency,
             system,
             isRatio: Boolean(yCol?.requiresWeightedAggregation && yCol.storageCode === 'R'),
           })} (${cell?.n ?? 0} rows)`,
@@ -2498,7 +2876,7 @@ function build3DSpatialSpec(
         secondaryValue: n,
         colorTone: ySum >= 0 ? 'accent' : 'negative',
         tooltipTitle: `${xLabel} · ${yCol?.name ?? 'Primary'}`,
-        tooltipMetric: formatMetricValue(ySum, { currency, system }),
+        tooltipMetric: formatMetricValue(ySum, { currency: yCurrency, system }),
       });
       points.push({
         id: `${xi}-1`,
@@ -2510,18 +2888,20 @@ function build3DSpatialSpec(
         secondaryValue: n,
         colorTone: sSum >= 0 ? 'positive' : 'warning',
         tooltipTitle: `${xLabel} · ${secCol?.name ?? 'Secondary'}`,
-        tooltipMetric: formatMetricValue(sSum, { currency, system }),
+        tooltipMetric: formatMetricValue(sSum, { currency: secCurrency, system }),
       });
     });
   }
 
   return {
     mode: profile.timeColumns.length > 0 ? 'cohort-towers' : 'terrain-bars',
-    title: `3D Multivariate Ledger Topology (${xCol?.name ?? 'X'} × ${zCol?.name ?? 'Z'} → ${yCol?.name ?? 'Elevation'})`,
+    title: hasDistinctZ
+      ? `3D Multivariate Ledger Topology (${xCol?.name ?? 'X'} × ${zCol?.name ?? 'Z'} → ${yCol?.name ?? 'Elevation'})`
+      : `3D Multivariate Ledger Topology (${xCol?.name ?? 'X'} × Metric Comparison → ${yCol?.name ?? 'Elevation'})`,
     subtitle: 'Interactive Three.js spatial matrix — drag to orbit, scroll to zoom, hover columns to inspect exact grain metrics',
     xAxisLabel: xCol?.name ?? 'Dimension X',
     yAxisLabel: yCol?.name ?? 'Magnitude',
-    zAxisLabel: zCol?.name ?? 'Dimension Z',
+    zAxisLabel: hasDistinctZ ? (zCol?.name ?? 'Dimension Z') : 'Metric Comparison',
     xCategories: xValues,
     zCategories: zValues,
     points,

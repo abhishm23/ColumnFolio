@@ -5,7 +5,8 @@
  * High-speed deterministic CSV / TSV / Delimited / JSON dataset parser
  * with automatic delimiter detection, RFC-4180 quote escaping, leading-zero
  * identifier protection, Indian & international currency/number normalization,
- * accounting negative parentheses `(1,250.00)`, and bps/percentage parsing.
+ * accounting negative parentheses `(1,250.00)`, scientific notation, and
+ * chunked streaming UTF-8 ingestion for multi-million-row files.
  */
 
 import { buildSafeCsv } from '../lib/spreadsheetSecurity';
@@ -40,6 +41,49 @@ export function isNullLike(raw: string): boolean {
 }
 
 /**
+ * Deduplicates blank and colliding column headers deterministically (case-insensitive).
+ */
+export function deduplicateHeaders(rawHeaders: string[]): string[] {
+  const used = new Set<string>();
+  return rawHeaders.map((raw, idx) => {
+    const base = raw.trim() || `column_${idx + 1}`;
+    let candidate = base;
+    let suffix = 2;
+    while (used.has(candidate.toLowerCase())) {
+      candidate = `${base}_${suffix}`;
+      suffix += 1;
+    }
+    used.add(candidate.toLowerCase());
+    return candidate;
+  });
+}
+
+function assertNotBinaryText(sample: string, filename = 'Uploaded file'): void {
+  if (sample.startsWith('%PDF-')) {
+    throw new Error(
+      `Binary PDF document detected ('${filename}'). Export tabular data as .csv, .tsv, .json, or .xlsx first.`,
+    );
+  }
+  const limit = Math.min(sample.length, 4096);
+  if (limit === 0) return;
+  let badChars = 0;
+  for (let i = 0; i < limit; i++) {
+    const code = sample.charCodeAt(i);
+    if (
+      code === 0xfffd ||
+      (code < 32 && code !== 9 && code !== 10 && code !== 13)
+    ) {
+      badChars++;
+    }
+  }
+  if (badChars >= 4 && badChars / limit > 0.03) {
+    throw new Error(
+      `Binary or unsupported non-text characters detected in '${filename}'. Upload a valid UTF-8 CSV, TSV, JSON, or .xlsx file.`,
+    );
+  }
+}
+
+/**
  * Deterministically parses financial & quantitative strings while protecting
  * leading-zero identifiers (like `004912` or `01-2026`) from silent coercion.
  */
@@ -49,9 +93,8 @@ export function parseFinancialNumber(raw: string): ParsedNumericToken | null {
     return null;
   }
 
-  // Detect leading-zero alphanumeric or pure-digit codes (e.g., "00142" with length > 1 and no decimal)
-  const hasLeadingZero =
-    /^0\d+$/.test(trimmed) && trimmed.length >= 2;
+  // Detect leading-zero pure-digit codes (e.g., "00142" with length >= 2 and no decimal)
+  const hasLeadingZero = /^0\d+$/.test(trimmed) && trimmed.length >= 2;
 
   let s = trimmed;
   let isNegative = false;
@@ -112,7 +155,7 @@ export function parseFinancialNumber(raw: string): ParsedNumericToken | null {
 
   // Strip Indian (1,53,670.50) or International (153,670.50) thousand commas & thin spaces
   const cleaned = s.replace(/[,_\s\u00A0]/g, '');
-  if (!/^\d+(\.\d+)?$/.test(cleaned) && !/^\.\d+$/.test(cleaned)) {
+  if (!/^(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(cleaned)) {
     return null;
   }
 
@@ -174,7 +217,7 @@ function detectDelimiter(sampleText: string): {
   ];
 
   const lines = sampleText
-    .split(/\r?\n/)
+    .split(/\r\n|\r|\n/)
     .map((l) => l.trim())
     .filter((l) => l.length > 0)
     .slice(0, 12);
@@ -215,8 +258,364 @@ function detectDelimiter(sampleText: string): {
   return { delimiter: best.char, format: best.format };
 }
 
+function isPlainJsonObject(val: unknown): val is Record<string, unknown> {
+  return val !== null && typeof val === 'object' && !Array.isArray(val);
+}
+
+function extractJsonRecords(parsedJson: unknown): Record<string, unknown>[] | null {
+  if (Array.isArray(parsedJson)) {
+    const objs = parsedJson.filter(isPlainJsonObject);
+    return objs.length > 0 ? objs : [];
+  }
+  if (!isPlainJsonObject(parsedJson)) {
+    return null;
+  }
+
+  const wrapperKeys = ['data', 'rows', 'items', 'records', 'results'];
+  for (const key of wrapperKeys) {
+    if (Object.hasOwn(parsedJson, key) && Array.isArray(parsedJson[key])) {
+      const arr = parsedJson[key] as unknown[];
+      const objs = arr.filter(isPlainJsonObject);
+      return objs;
+    }
+  }
+
+  for (const key of Object.keys(parsedJson)) {
+    if (Array.isArray(parsedJson[key])) {
+      const arr = parsedJson[key] as unknown[];
+      return arr.filter(isPlainJsonObject);
+    }
+  }
+
+  // Reject single nested metadata objects instead of coercing them to "[object Object]"
+  const keys = Object.keys(parsedJson);
+  if (keys.length === 0) return [];
+  for (const k of keys) {
+    const v = parsedJson[k];
+    if (v !== null && typeof v === 'object') {
+      return null;
+    }
+  }
+  return [parsedJson];
+}
+
+function flattenJsonRecord(rec: Record<string, unknown>): Record<string, string> {
+  const flat: Record<string, string> = {};
+  for (const key of Object.keys(rec)) {
+    const val = rec[key];
+    if (val === null || val === undefined) {
+      flat[key] = '';
+    } else if (Array.isArray(val)) {
+      flat[key] = JSON.stringify(val);
+    } else if (isPlainJsonObject(val)) {
+      const subKeys = Object.keys(val);
+      if (subKeys.length === 0) {
+        flat[key] = '';
+      } else {
+        for (const sk of subKeys) {
+          const sv = val[sk];
+          flat[`${key}.${sk}`] =
+            sv === null || sv === undefined
+              ? ''
+              : typeof sv === 'object'
+                ? JSON.stringify(sv)
+                : String(sv);
+        }
+      }
+    } else {
+      flat[key] = String(val);
+    }
+  }
+  return flat;
+}
+
+function parseJsonPayload(
+  parsedJson: unknown,
+  name: string,
+  id: string,
+  byteSize: number,
+  t0: number,
+): ParsedDataset {
+  const records = extractJsonRecords(parsedJson);
+  if (!records || records.length === 0) {
+    return {
+      id,
+      name,
+      sourceFormat: 'JSON',
+      headers: [],
+      rows: [],
+      numericColumnsCache: new Map(),
+      parseTimeMs: Math.round((performance.now() - t0) * 100) / 100,
+      byteSize,
+    };
+  }
+
+  const keyOrder: string[] = [];
+  const keySet = new Set<string>();
+  const flatRows: Record<string, string>[] = new Array(records.length);
+
+  for (let r = 0; r < records.length; r++) {
+    const flat = flattenJsonRecord(records[r]);
+    flatRows[r] = flat;
+    for (const k of Object.keys(flat)) {
+      if (!keySet.has(k)) {
+        keySet.add(k);
+        keyOrder.push(k);
+      }
+    }
+  }
+
+  if (keyOrder.length === 0) {
+    return {
+      id,
+      name,
+      sourceFormat: 'JSON',
+      headers: [],
+      rows: [],
+      numericColumnsCache: new Map(),
+      parseTimeMs: Math.round((performance.now() - t0) * 100) / 100,
+      byteSize,
+    };
+  }
+
+  const headers = deduplicateHeaders(keyOrder);
+  const rows: string[][] = new Array(flatRows.length);
+  for (let r = 0; r < flatRows.length; r++) {
+    const rec = flatRows[r];
+    const row = new Array<string>(headers.length);
+    for (let c = 0; c < keyOrder.length; c++) {
+      const k = keyOrder[c];
+      row[c] = Object.hasOwn(rec, k) ? rec[k] : '';
+    }
+    rows[r] = row;
+  }
+
+  return {
+    id,
+    name,
+    sourceFormat: 'JSON',
+    headers,
+    rows,
+    numericColumnsCache: new Map(),
+    parseTimeMs: Math.round((performance.now() - t0) * 100) / 100,
+    byteSize,
+  };
+}
+
+class DelimitedScanner {
+  private headers: string[] | null = null;
+  private colCount = 0;
+  private rows: string[][] = [];
+  private currentRow: string[] = [];
+  private inQuotes = false;
+  private fieldHasQuote = false;
+  private quoteClosed = false;
+  private seenNonSpace = false;
+  private hasEscapedQuotes = false;
+  private pendingQuoteInQuotes = false;
+  private prevWasCR = false;
+  private fieldBuf = '';
+  private internPools: Map<string, string>[] = [];
+
+  constructor(private readonly delimiter: string) {}
+
+  private internValue(colIdx: number, val: string): string {
+    if (val.length === 0 || val.length > 64) return val;
+    let pool = this.internPools[colIdx];
+    if (!pool) {
+      pool = new Map<string, string>();
+      this.internPools[colIdx] = pool;
+    }
+    const existing = pool.get(val);
+    if (existing !== undefined) return existing;
+    if (pool.size < 4096) {
+      pool.set(val, val);
+    }
+    return val;
+  }
+
+  private commitField(): void {
+    let val = this.fieldBuf;
+    this.fieldBuf = '';
+    if (this.hasEscapedQuotes) {
+      val = val.replace(/""/g, '"');
+    }
+    val = val.trim();
+    const colIdx = this.currentRow.length;
+    if (this.headers !== null) {
+      val = this.internValue(colIdx, val);
+    }
+    this.currentRow.push(val);
+    this.inQuotes = false;
+    this.fieldHasQuote = false;
+    this.quoteClosed = false;
+    this.seenNonSpace = false;
+    this.hasEscapedQuotes = false;
+    this.pendingQuoteInQuotes = false;
+  }
+
+  private commitRow(): void {
+    const row = this.currentRow;
+    this.currentRow = [];
+    if (row.length === 0 || (row.length === 1 && row[0] === '')) {
+      return;
+    }
+    if (this.headers === null) {
+      this.headers = deduplicateHeaders(row);
+      this.colCount = this.headers.length;
+      return;
+    }
+    if (row.length === this.colCount) {
+      this.rows.push(row);
+    } else if (row.length < this.colCount) {
+      while (row.length < this.colCount) row.push('');
+      this.rows.push(row);
+    } else {
+      row.length = this.colCount;
+      this.rows.push(row);
+    }
+  }
+
+  public feedChunk(chunk: string, isFinal: boolean): void {
+    const len = chunk.length;
+    let i = 0;
+    let segStart = 0;
+
+    if (this.prevWasCR) {
+      this.prevWasCR = false;
+      if (len > 0 && chunk[0] === '\n') {
+        i = 1;
+        segStart = 1;
+      }
+    }
+
+    if (this.pendingQuoteInQuotes) {
+      this.pendingQuoteInQuotes = false;
+      if (len > 0 && chunk[0] === '"') {
+        this.fieldBuf += '"';
+        this.hasEscapedQuotes = true;
+        i = 1;
+        segStart = 1;
+      } else {
+        this.inQuotes = false;
+        this.quoteClosed = true;
+      }
+    }
+
+    while (i < len) {
+      const ch = chunk[i];
+      if (this.inQuotes) {
+        if (ch === '"') {
+          if (i > segStart) {
+            this.fieldBuf += chunk.slice(segStart, i);
+          }
+          if (i + 1 < len) {
+            if (chunk[i + 1] === '"') {
+              this.fieldBuf += '"';
+              i += 2;
+              segStart = i;
+              continue;
+            }
+            this.inQuotes = false;
+            this.quoteClosed = true;
+            i++;
+            segStart = i;
+            continue;
+          } else {
+            this.pendingQuoteInQuotes = true;
+            i++;
+            segStart = i;
+            break;
+          }
+        }
+        i++;
+        continue;
+      }
+
+      if (!this.seenNonSpace) {
+        if (ch === ' ' || (ch === '\t' && this.delimiter !== '\t')) {
+          i++;
+          segStart = i;
+          continue;
+        }
+        if (ch === '"') {
+          this.inQuotes = true;
+          this.fieldHasQuote = true;
+          this.seenNonSpace = true;
+          i++;
+          segStart = i;
+          continue;
+        }
+      }
+
+      if (ch === this.delimiter) {
+        if (!this.quoteClosed && i > segStart) {
+          this.fieldBuf += chunk.slice(segStart, i);
+        }
+        this.commitField();
+        i++;
+        segStart = i;
+        continue;
+      }
+
+      if (ch === '\r' || ch === '\n') {
+        if (!this.quoteClosed && i > segStart) {
+          this.fieldBuf += chunk.slice(segStart, i);
+        }
+        this.commitField();
+        this.commitRow();
+        if (ch === '\r') {
+          if (i + 1 < len) {
+            if (chunk[i + 1] === '\n') i += 2;
+            else i++;
+          } else {
+            this.prevWasCR = true;
+            i++;
+          }
+        } else {
+          i++;
+        }
+        segStart = i;
+        continue;
+      }
+
+      if (!this.quoteClosed) {
+        this.seenNonSpace = true;
+      }
+      i++;
+    }
+
+    if (!this.quoteClosed && segStart < len) {
+      this.fieldBuf += chunk.slice(segStart, len);
+    }
+
+    if (isFinal) {
+      if (this.pendingQuoteInQuotes) {
+        this.pendingQuoteInQuotes = false;
+        this.inQuotes = false;
+        this.quoteClosed = true;
+      }
+      if (
+        this.fieldBuf.length > 0 ||
+        this.fieldHasQuote ||
+        this.currentRow.length > 0
+      ) {
+        this.commitField();
+        this.commitRow();
+      }
+    }
+  }
+
+  public finish(): { headers: string[]; rows: string[][] } {
+    return {
+      headers: this.headers ?? [],
+      rows: this.rows,
+    };
+  }
+}
+
 /**
- * Single-pass RFC-4180 byte/character scanner for delimited text or JSON array records.
+ * Single-pass RFC-4180 character scanner for delimited text or JSON array records.
  */
 export function parseDatasetText(
   rawText: string,
@@ -224,169 +623,124 @@ export function parseDatasetText(
   id = 'custom-dataset',
 ): ParsedDataset {
   const t0 = performance.now();
-  const trimmedStart = rawText.replace(/^\uFEFF/, '').trim();
+  const bomOffset = rawText.charCodeAt(0) === 0xfeff ? 1 : 0;
+  let firstNonWs = bomOffset;
+  while (firstNonWs < rawText.length && rawText.charCodeAt(firstNonWs) <= 32) {
+    firstNonWs++;
+  }
 
-  if (trimmedStart.startsWith('[') || trimmedStart.startsWith('{')) {
+  assertNotBinaryText(rawText.slice(firstNonWs, firstNonWs + 4096), name);
+
+  const firstCh = rawText[firstNonWs];
+  if (firstCh === '[' || firstCh === '{') {
+    let parsedJson: unknown;
+    let jsonValid = false;
     try {
-      const parsedJson = JSON.parse(trimmedStart);
-      const records: Record<string, unknown>[] = Array.isArray(parsedJson)
-        ? parsedJson
-        : Array.isArray(parsedJson.data)
-          ? parsedJson.data
-          : Array.isArray(parsedJson.rows)
-            ? parsedJson.rows
-            : [parsedJson];
-
-      const headerSet = new Set<string>();
-      for (let i = 0; i < Math.min(records.length, 100); i++) {
-        const rec = records[i];
-        if (rec && typeof rec === 'object') {
-          Object.keys(rec).forEach((k) => headerSet.add(k));
-        }
-      }
-      const headers = Array.from(headerSet);
-      const rows: string[][] = new Array(records.length);
-      for (let r = 0; r < records.length; r++) {
-        const rec = (records[r] ?? {}) as Record<string, unknown>;
-        const row = new Array<string>(headers.length);
-        for (let c = 0; c < headers.length; c++) {
-          const v = rec[headers[c]];
-          row[c] = v === null || v === undefined ? '' : String(v);
-        }
-        rows[r] = row;
-      }
-
-      return {
-        id,
-        name,
-        sourceFormat: 'JSON',
-        headers,
-        rows,
-        numericColumnsCache: new Map(),
-        parseTimeMs: Math.round((performance.now() - t0) * 100) / 100,
-        byteSize: rawText.length,
-      };
+      parsedJson = JSON.parse(bomOffset === 0 ? rawText : rawText.slice(bomOffset));
+      jsonValid = true;
     } catch {
-      // Fall through to delimited scanner
+      // Fall through to delimited scanner for malformed JSON fragments
+    }
+    if (jsonValid) {
+      return parseJsonPayload(parsedJson, name, id, rawText.length, t0);
     }
   }
 
-  const { delimiter, format } = detectDelimiter(trimmedStart.slice(0, 8192));
-  const allRows: string[][] = [];
-  let currentRow: string[] = [];
-  let fieldStart = 0;
-  let inQuotes = false;
-  let hasEscapedQuotes = false;
-  const text = rawText.replace(/^\uFEFF/, '');
-  const len = text.length;
+  const { delimiter, format } = detectDelimiter(
+    rawText.slice(firstNonWs, firstNonWs + 8192),
+  );
+  const scanner = new DelimitedScanner(delimiter);
 
-  let i = 0;
-  const pushField = (endIdx: number) => {
-    let rawField = text.slice(fieldStart, endIdx);
-    if (rawField.startsWith('"') && rawField.endsWith('"') && rawField.length >= 2) {
-      rawField = rawField.slice(1, -1);
-      if (hasEscapedQuotes) {
-        rawField = rawField.replace(/""/g, '"');
-      }
-    }
-    currentRow.push(rawField.trim());
-    hasEscapedQuotes = false;
-  };
-
-  while (i < len) {
-    const ch = text[i];
-    if (inQuotes) {
-      if (ch === '"') {
-        if (i + 1 < len && text[i + 1] === '"') {
-          hasEscapedQuotes = true;
-          i += 2;
-          continue;
-        } else {
-          inQuotes = false;
-        }
-      }
-      i++;
-      continue;
-    }
-
-    if (ch === '"' && i === fieldStart) {
-      inQuotes = true;
-      i++;
-      continue;
-    }
-
-    if (ch === delimiter) {
-      pushField(i);
-      i++;
-      fieldStart = i;
-      continue;
-    }
-
-    if (ch === '\r' || ch === '\n') {
-      pushField(i);
-      if (currentRow.length > 1 || (currentRow.length === 1 && currentRow[0] !== '')) {
-        allRows.push(currentRow);
-      }
-      currentRow = [];
-      if (ch === '\r' && i + 1 < len && text[i + 1] === '\n') {
-        i += 2;
-      } else {
-        i++;
-      }
-      fieldStart = i;
-      continue;
-    }
-
-    i++;
-  }
-
-  if (fieldStart <= len) {
-    pushField(len);
-    if (currentRow.length > 1 || (currentRow.length === 1 && currentRow[0] !== '')) {
-      allRows.push(currentRow);
+  // Feed in bounded slices so V8 never pins a single giant parent string across millions of rows
+  const CHUNK_CHARS = 262_144;
+  const totalLen = rawText.length;
+  if (totalLen - bomOffset <= CHUNK_CHARS) {
+    scanner.feedChunk(bomOffset === 0 ? rawText : rawText.slice(bomOffset), true);
+  } else {
+    for (let pos = bomOffset; pos < totalLen; pos += CHUNK_CHARS) {
+      const end = Math.min(totalLen, pos + CHUNK_CHARS);
+      scanner.feedChunk(rawText.slice(pos, end), end === totalLen);
     }
   }
 
-  if (allRows.length === 0) {
-    return {
-      id,
-      name,
-      sourceFormat: format,
-      headers: [],
-      rows: [],
-      numericColumnsCache: new Map(),
-      parseTimeMs: Math.round((performance.now() - t0) * 100) / 100,
-      byteSize: rawText.length,
-    };
-  }
-
-  const rawHeaders = allRows[0];
-  const headers = rawHeaders.map((h, idx) => (h.length > 0 ? h : `column_${idx + 1}`));
-  const colCount = headers.length;
-  const dataRows: string[][] = [];
-
-  for (let r = 1; r < allRows.length; r++) {
-    const row = allRows[r];
-    if (row.length === colCount) {
-      dataRows.push(row);
-    } else if (row.length < colCount) {
-      const padded = row.slice();
-      while (padded.length < colCount) padded.push('');
-      dataRows.push(padded);
-    } else {
-      dataRows.push(row.slice(0, colCount));
-    }
-  }
-
+  const { headers, rows } = scanner.finish();
   return {
     id,
     name,
     sourceFormat: format,
     headers,
-    rows: dataRows,
+    rows,
     numericColumnsCache: new Map(),
     parseTimeMs: Math.round((performance.now() - t0) * 100) / 100,
     byteSize: rawText.length,
+  };
+}
+
+/**
+ * Chunked UTF-8 byte-stream parser for large CSV/TSV/JSON files (avoids creating a giant full-file JS string).
+ */
+export function parseDatasetBytes(
+  bytes: Uint8Array,
+  name = 'Uploaded Ledger',
+  id = 'custom-dataset',
+): ParsedDataset {
+  const t0 = performance.now();
+  if (bytes.length === 0) {
+    return {
+      id,
+      name,
+      sourceFormat: 'CSV',
+      headers: [],
+      rows: [],
+      numericColumnsCache: new Map(),
+      parseTimeMs: 0,
+      byteSize: 0,
+    };
+  }
+
+  let offset = 0;
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    offset = 3;
+  }
+
+  const decoder = new TextDecoder('utf-8');
+  const headText = decoder.decode(bytes.subarray(offset, Math.min(bytes.length, offset + 16384)));
+  let firstNonWs = 0;
+  while (firstNonWs < headText.length && headText.charCodeAt(firstNonWs) <= 32) {
+    firstNonWs++;
+  }
+  assertNotBinaryText(headText.slice(firstNonWs, firstNonWs + 4096), name);
+
+  const firstCh = headText[firstNonWs];
+  if (firstCh === '[' || firstCh === '{') {
+    const fullText = new TextDecoder('utf-8').decode(bytes.subarray(offset));
+    return parseDatasetText(fullText, name, id);
+  }
+
+  const { delimiter, format } = detectDelimiter(headText.slice(firstNonWs, firstNonWs + 8192));
+  const scanner = new DelimitedScanner(delimiter);
+
+  const BYTE_CHUNK = 512 * 1024;
+  const streamDecoder = new TextDecoder('utf-8');
+  for (let pos = offset; pos < bytes.length; pos += BYTE_CHUNK) {
+    const end = Math.min(bytes.length, pos + BYTE_CHUNK);
+    const isFinal = end === bytes.length;
+    const decoded = streamDecoder.decode(bytes.subarray(pos, end), { stream: !isFinal });
+    if (decoded.length > 0 || isFinal) {
+      scanner.feedChunk(decoded, isFinal);
+    }
+  }
+
+  const { headers, rows } = scanner.finish();
+  return {
+    id,
+    name,
+    sourceFormat: format,
+    headers,
+    rows,
+    numericColumnsCache: new Map(),
+    parseTimeMs: Math.round((performance.now() - t0) * 100) / 100,
+    byteSize: bytes.byteLength,
   };
 }
 

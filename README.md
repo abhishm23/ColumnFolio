@@ -74,6 +74,7 @@ npm run preview
 Feedback from users, students, accountants, analysts, and developers is always welcome:
 
 - **Email directly:** Send ideas, bug reports, or edge-case samples to **[rulefolio@proton.me](mailto:rulefolio@proton.me)** (no GitHub account required).
+- **Support & Issue Templates:** See [.github/SUPPORT.md](./.github/SUPPORT.md) or choose an issue template at [github.com/abhishm23/ColumnFolio/issues/new/choose](https://github.com/abhishm23/ColumnFolio/issues/new/choose).
 - **GitHub Issues & PRs:** Read [CONTRIBUTING.md](./CONTRIBUTING.md) before opening a pull request.
 
 ---

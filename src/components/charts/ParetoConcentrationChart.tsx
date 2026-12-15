@@ -50,13 +50,21 @@ export function ParetoConcentrationChart({
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
 
-  const maxAbs = Math.max(1e-6, ...items.map((d) => Math.abs(d.primaryValue)));
+  let maxAbs = 1e-6;
+  for (let i = 0; i < items.length; i++) {
+    const v = Math.abs(items[i].primaryValue);
+    if (Number.isFinite(v) && v > maxAbs) maxAbs = v;
+  }
   const stepW = plotW / items.length;
   const barW = Math.min(40, Math.max(8, stepW * 0.56));
 
   const yPct = (pct: number) => padT + (1 - Math.min(100, Math.max(0, pct)) / 100) * plotH;
   const fmt = (v: number) =>
-    formatMetricValue(v, { currency, system: numberSystem, compact: true });
+    formatMetricValue(Math.abs(v) < 1e-6 ? 0 : v, {
+      currency,
+      system: numberSystem,
+      compact: true,
+    });
 
   const curvePts = items
     .map((d, i) => {

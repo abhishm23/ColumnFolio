@@ -5,6 +5,8 @@ title: "[Bug] "
 labels: bug
 ---
 
+<!-- Prefer email without a GitHub account? Send synthetic details directly to rulefolio@proton.me -->
+
 ### Which view or exporter had the issue?
 <!-- e.g. Executive Overview, Schema Atlas, Ledger & Rules, Cockpit, .xlsx / .html / .csv / .sql export, etc. -->
 

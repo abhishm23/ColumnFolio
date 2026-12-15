@@ -1,9 +1,12 @@
 import {
   AlertTriangle,
+  Code2,
   Database,
   FileSpreadsheet,
   FolderOpen,
   Lock,
+  Mail,
+  MessageSquarePlus,
   Plus,
   ShieldCheck,
   Upload,
@@ -30,6 +33,7 @@ import { SchemaAtlasView } from './components/SchemaAtlasView';
 import {
   COLUMNFOLIO_CONTACT_EMAIL,
   COLUMNFOLIO_GITHUB_URL,
+  COLUMNFOLIO_ISSUES_URL,
   COLUMNFOLIO_ON_DEVICE_BADGE,
   COLUMNFOLIO_ZERO_LIABILITY_FOOTER,
   TermsModal,
@@ -37,7 +41,7 @@ import {
 import { BUNDLED_DATASETS } from './data/sampleDatasets';
 import { buildDeterministicAnalysis } from './engine/analysisBuilder';
 import { generateAuditEvidenceSqlPack } from './engine/auditPackExporter';
-import { parseDatasetText, serializeDatasetToCsv } from './engine/csvParser';
+import { parseDatasetText, parseFinancialNumber, serializeDatasetToCsv } from './engine/csvParser';
 import {
   DEFAULT_COCKPIT_CONFIG,
   THEME_PRESETS,
@@ -56,6 +60,7 @@ import {
 } from './lib/browserWorkspace';
 import { triggerBlobDownload } from './lib/spreadsheetSecurity';
 import {
+  analyzeOnlyAsync,
   ingestBrowserFileAsync,
   parseAndProfileFileAsync,
   profileAndAnalyzeAsync,
@@ -64,13 +69,18 @@ import {
 } from './lib/workerClient';
 import { buildDatasetWorkbookBytes } from './lib/xlsxCodec';
 
-interface WorkerComputedState {
-  key: string;
+interface WorkerProfileState {
+  dataset: ParsedDataset;
   profile: DatasetProfile;
+}
+
+interface WorkerAnalysisState {
+  dataset: ParsedDataset;
+  key: string;
   analysis: DeterministicAnalysis;
 }
 
-function buildComputeKey(
+function buildAnalysisKey(
   dataset: ParsedDataset,
   slicerFilters: Record<string, string>,
   numberSystem: string,
@@ -136,10 +146,13 @@ export default function App() {
     label: string;
     filename?: string;
   }>({ active: false, label: '' });
-  const [workerComputed, setWorkerComputed] = useState<WorkerComputedState | null>(null);
+  const [workerProfile, setWorkerProfile] = useState<WorkerProfileState | null>(null);
+  const [workerAnalysis, setWorkerAnalysis] = useState<WorkerAnalysisState | null>(null);
 
   const quickUploadRef = useRef<HTMLInputElement | null>(null);
   const zeroStateUploadRef = useRef<HTMLInputElement | null>(null);
+  const workerGenRef = useRef(0);
+  const uploadedFilesRef = useRef<Map<string, File>>(new Map());
   const lastLargeResultRef = useRef<{ profile: DatasetProfile; analysis: DeterministicAnalysis } | null>(
     null,
   );
@@ -215,9 +228,9 @@ export default function App() {
     };
   }, []);
 
-  const currentComputeKey = useMemo(
+  const currentAnalysisKey = useMemo(
     () =>
-      buildComputeKey(
+      buildAnalysisKey(
         activeDataset,
         slicerFilters,
         cockpit.numberSystem,
@@ -226,65 +239,148 @@ export default function App() {
     [activeDataset, slicerFilters, cockpit.numberSystem, cockpit.currencyOverride],
   );
 
-  // Offload large (>= 5,000 rows) re-profiling/re-slicing to Web Worker automatically
+  const isLargeDataset = activeDataset.rows.length >= WORKER_ROW_THRESHOLD;
+  const hasCachedWorkerProfile =
+    workerProfile !== null && workerProfile.dataset === activeDataset;
+  const hasCachedWorkerAnalysis =
+    workerAnalysis !== null &&
+    workerAnalysis.dataset === activeDataset &&
+    workerAnalysis.key === currentAnalysisKey;
+
+  // Profile small (< 5,000 rows) datasets purely from activeDataset (decoupled from slicers & cockpit display state)
+  const localProfile = useMemo(() => {
+    if (isLargeDataset) return null;
+    return profileDataset(activeDataset);
+  }, [activeDataset, isLargeDataset]);
+
+  // Offload large (>= 5,000 rows) profiling ONCE per activeDataset; re-slice via Worker cache with zero row cloning
   useEffect(() => {
-    if (activeDataset.rows.length < WORKER_ROW_THRESHOLD) return;
-    if (workerComputed && workerComputed.key === currentComputeKey) return;
+    if (!isLargeDataset) return;
 
-    let cancelled = false;
-    setWorkerBusy({
-      active: true,
-      label: `Profiling ${activeDataset.rows.length.toLocaleString()} rows inside local Web Worker...`,
-      filename: activeDataset.name,
-    });
-
-    void profileAndAnalyzeAsync({
-      dataset: activeDataset,
-      slicerFilters,
-      numberSystem: cockpit.numberSystem,
-      currencyOverride: cockpit.currencyOverride,
-    })
-      .then((res) => {
-        if (cancelled) return;
-        setWorkerComputed({
-          key: currentComputeKey,
-          profile: res.profile,
-          analysis: res.analysis,
-        });
-      })
-      .catch((err: unknown) => {
-        if (cancelled) return;
-        setDiagnosticError({
-          title: 'Could not profile large dataset in browser worker',
-          detail: err instanceof Error ? err.message : 'Unexpected profiling error.',
-          filename: activeDataset.name,
-        });
-      })
-      .finally(() => {
-        if (!cancelled) setWorkerBusy({ active: false, label: '' });
+    if (!hasCachedWorkerProfile) {
+      const myGen = ++workerGenRef.current;
+      let cancelled = false;
+      setWorkerBusy({
+        active: true,
+        label: `Profiling ${activeDataset.rows.length.toLocaleString()} rows inside local Web Worker...`,
+        filename: activeDataset.name,
       });
 
-    return () => {
-      cancelled = true;
-    };
+      void profileAndAnalyzeAsync({
+        dataset: activeDataset,
+        slicerFilters,
+        numberSystem: cockpit.numberSystem,
+        currencyOverride: cockpit.currencyOverride,
+      })
+        .then((res) => {
+          if (cancelled || workerGenRef.current !== myGen) return;
+          setWorkerProfile({ dataset: activeDataset, profile: res.profile });
+          setWorkerAnalysis({
+            dataset: activeDataset,
+            key: currentAnalysisKey,
+            analysis: res.analysis,
+          });
+        })
+        .catch((err: unknown) => {
+          if (cancelled || workerGenRef.current !== myGen) return;
+          setDiagnosticError({
+            title: 'Could not profile large dataset in browser worker',
+            detail: err instanceof Error ? err.message : 'Unexpected profiling error.',
+            filename: activeDataset.name,
+          });
+        })
+        .finally(() => {
+          if (!cancelled && workerGenRef.current === myGen) {
+            setWorkerBusy({ active: false, label: '' });
+          }
+        });
+
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (!hasCachedWorkerAnalysis && workerProfile) {
+      const myGen = ++workerGenRef.current;
+      let cancelled = false;
+
+      void analyzeOnlyAsync({
+        dataset: activeDataset,
+        profile: workerProfile.profile,
+        slicerFilters,
+        numberSystem: cockpit.numberSystem,
+        currencyOverride: cockpit.currencyOverride,
+      })
+        .then((res) => {
+          if (cancelled || workerGenRef.current !== myGen) return;
+          setWorkerAnalysis({
+            dataset: activeDataset,
+            key: currentAnalysisKey,
+            analysis: res.analysis,
+          });
+        })
+        .catch((err: unknown) => {
+          if (cancelled || workerGenRef.current !== myGen) return;
+          setDiagnosticError({
+            title: 'Could not update filtered analysis in browser worker',
+            detail: err instanceof Error ? err.message : 'Unexpected analysis error.',
+            filename: activeDataset.name,
+          });
+        });
+
+      return () => {
+        cancelled = true;
+      };
+    }
   }, [
+    isLargeDataset,
+    hasCachedWorkerProfile,
+    hasCachedWorkerAnalysis,
+    workerProfile,
     activeDataset,
-    currentComputeKey,
+    currentAnalysisKey,
     slicerFilters,
     cockpit.numberSystem,
     cockpit.currencyOverride,
-    workerComputed,
   ]);
 
-  // Use cached Web Worker result when present; avoid main-thread blocking on >=5,000-row slices
+  // Use cached profile/analysis; slicer/numberSystem/currency changes never re-run profileDataset
   const { profile, analysis } = useMemo(() => {
-    if (workerComputed && workerComputed.key === currentComputeKey) {
-      return {
-        profile: workerComputed.profile,
-        analysis: workerComputed.analysis,
-      };
+    if (!isLargeDataset && localProfile) {
+      const anal = buildDeterministicAnalysis(activeDataset, localProfile, {
+        slicerFilters,
+        numberSystem: cockpit.numberSystem,
+        currencyOverride: cockpit.currencyOverride,
+      });
+      return { profile: localProfile, analysis: anal };
     }
-    if (activeDataset.rows.length >= WORKER_ROW_THRESHOLD && lastLargeResultRef.current) {
+    if (isLargeDataset && hasCachedWorkerProfile) {
+      if (hasCachedWorkerAnalysis && workerAnalysis) {
+        return {
+          profile: workerProfile.profile,
+          analysis: workerAnalysis.analysis,
+        };
+      }
+      if (workerAnalysis && workerAnalysis.dataset === activeDataset) {
+        return {
+          profile: workerProfile.profile,
+          analysis: workerAnalysis.analysis,
+        };
+      }
+      if (lastLargeResultRef.current) {
+        return {
+          profile: workerProfile.profile,
+          analysis: lastLargeResultRef.current.analysis,
+        };
+      }
+      const anal = buildDeterministicAnalysis(activeDataset, workerProfile.profile, {
+        slicerFilters,
+        numberSystem: cockpit.numberSystem,
+        currencyOverride: cockpit.currencyOverride,
+      });
+      return { profile: workerProfile.profile, analysis: anal };
+    }
+    if (isLargeDataset && lastLargeResultRef.current) {
       return lastLargeResultRef.current;
     }
     const prof = profileDataset(activeDataset);
@@ -295,8 +391,12 @@ export default function App() {
     });
     return { profile: prof, analysis: anal };
   }, [
-    workerComputed,
-    currentComputeKey,
+    isLargeDataset,
+    localProfile,
+    hasCachedWorkerProfile,
+    hasCachedWorkerAnalysis,
+    workerProfile,
+    workerAnalysis,
     activeDataset,
     slicerFilters,
     cockpit.numberSystem,
@@ -318,22 +418,31 @@ export default function App() {
     (id: string) => {
       const found = BUNDLED_DATASETS.find((d) => d.id === id);
       if (!found) return;
+      workerGenRef.current += 1;
       const parsed = parseDatasetText(found.csvText, found.name, found.id);
+      setWorkerBusy({ active: false, label: '' });
+      setWorkerProfile(null);
+      setWorkerAnalysis(null);
       setSelectedDatasetId(id);
+      setSlicerFilters({});
       setActiveDataset(parsed);
       setIsModifiedFromBundled(false);
       setZeroStateOpen(false);
       setDiagnosticError(null);
       setIngestWarnings([]);
-      setWorkerComputed(null);
       setMobileSidebarOpen(false);
     },
-    [setSelectedDatasetId],
+    [setSelectedDatasetId, setSlicerFilters],
   );
 
   const handleSelectCustom = useCallback(
     (ds: ParsedDataset) => {
+      workerGenRef.current += 1;
+      setWorkerBusy({ active: false, label: '' });
+      setWorkerProfile(null);
+      setWorkerAnalysis(null);
       setSelectedDatasetId(ds.id);
+      setSlicerFilters({});
       setActiveDataset(ds);
       setIsModifiedFromBundled(false);
       setZeroStateOpen(false);
@@ -341,11 +450,12 @@ export default function App() {
       setIngestWarnings([]);
       setMobileSidebarOpen(false);
     },
-    [setSelectedDatasetId],
+    [setSelectedDatasetId, setSlicerFilters],
   );
 
   const handleUploadFile = useCallback(
     async (file: File) => {
+      const myGen = ++workerGenRef.current;
       setDiagnosticError(null);
       setIngestWarnings([]);
       setWorkerBusy({
@@ -362,18 +472,28 @@ export default function App() {
           numberSystem: cockpit.numberSystem,
           currencyOverride: cockpit.currencyOverride,
         });
+        if (workerGenRef.current !== myGen) return;
 
-        const key = buildComputeKey(
+        const key = buildAnalysisKey(
           res.dataset,
           {},
           cockpit.numberSystem,
           cockpit.currencyOverride,
         );
-        setWorkerComputed({
-          key,
+        setWorkerProfile({
+          dataset: res.dataset,
           profile: res.profile,
+        });
+        setWorkerAnalysis({
+          dataset: res.dataset,
+          key,
           analysis: res.analysis,
         });
+        uploadedFilesRef.current.set(res.dataset.id, file);
+        if (uploadedFilesRef.current.size > 8) {
+          const oldestKey = uploadedFilesRef.current.keys().next().value;
+          if (oldestKey) uploadedFilesRef.current.delete(oldestKey);
+        }
         setCustomDatasets((prev) => [res.dataset, ...prev.filter((d) => d.id !== res.dataset.id)].slice(0, 8));
         setActiveDataset(res.dataset);
         saveCustomDataset(res.dataset);
@@ -389,6 +509,7 @@ export default function App() {
           `Loaded "${res.dataset.name}"${sheetNote} · ${res.dataset.rows.length.toLocaleString()} rows × ${res.dataset.headers.length} columns parsed 100% locally.`,
         );
       } catch (err: unknown) {
+        if (workerGenRef.current !== myGen) return;
         setDiagnosticError({
           title: 'Could not read uploaded file locally',
           detail:
@@ -398,7 +519,9 @@ export default function App() {
           filename: file.name,
         });
       } finally {
-        setWorkerBusy({ active: false, label: '' });
+        if (workerGenRef.current === myGen) {
+          setWorkerBusy({ active: false, label: '' });
+        }
       }
     },
     [
@@ -411,8 +534,76 @@ export default function App() {
     ],
   );
 
+  const handleSwitchWorkbookSheet = useCallback(
+    async (sheetName: string) => {
+      const file = uploadedFilesRef.current.get(activeDataset.id);
+      if (!file || sheetName === activeDataset.activeSheetName) return;
+
+      const myGen = ++workerGenRef.current;
+      setDiagnosticError(null);
+      setIngestWarnings([]);
+      setWorkerBusy({
+        active: true,
+        label: `Loading sheet "${sheetName}" from "${file.name}" inside local Web Worker...`,
+        filename: file.name,
+      });
+
+      try {
+        const res = await ingestBrowserFileAsync(file, {
+          datasetId: activeDataset.id,
+          sheetName,
+          slicerFilters: {},
+          numberSystem: cockpit.numberSystem,
+          currencyOverride: cockpit.currencyOverride,
+        });
+        if (workerGenRef.current !== myGen) return;
+
+        const key = buildAnalysisKey(
+          res.dataset,
+          {},
+          cockpit.numberSystem,
+          cockpit.currencyOverride,
+        );
+        setWorkerProfile({ dataset: res.dataset, profile: res.profile });
+        setWorkerAnalysis({ dataset: res.dataset, key, analysis: res.analysis });
+        setCustomDatasets((prev) =>
+          [res.dataset, ...prev.filter((d) => d.id !== res.dataset.id)].slice(0, 8),
+        );
+        setActiveDataset(res.dataset);
+        saveCustomDataset(res.dataset);
+        setSlicerFilters({});
+        setIsModifiedFromBundled(false);
+        setIngestWarnings(res.warnings);
+        showBanner(
+          `Switched "${res.dataset.name}" to sheet "${sheetName}" · ${res.dataset.rows.length.toLocaleString()} rows × ${res.dataset.headers.length} columns.`,
+        );
+      } catch (err: unknown) {
+        if (workerGenRef.current !== myGen) return;
+        setDiagnosticError({
+          title: `Could not load sheet "${sheetName}"`,
+          detail: err instanceof Error ? err.message : 'Unexpected workbook sheet read error.',
+          filename: file.name,
+        });
+      } finally {
+        if (workerGenRef.current === myGen) {
+          setWorkerBusy({ active: false, label: '' });
+        }
+      }
+    },
+    [
+      activeDataset.id,
+      activeDataset.activeSheetName,
+      cockpit.numberSystem,
+      cockpit.currencyOverride,
+      saveCustomDataset,
+      setSlicerFilters,
+      showBanner,
+    ],
+  );
+
   const handleIngestRawText = useCallback(
     async (rawText: string, fileName: string) => {
+      const myGen = ++workerGenRef.current;
       setDiagnosticError(null);
       setIngestWarnings([]);
       setWorkerBusy({
@@ -430,15 +621,21 @@ export default function App() {
           numberSystem: cockpit.numberSystem,
           currencyOverride: cockpit.currencyOverride,
         });
-        const key = buildComputeKey(
+        if (workerGenRef.current !== myGen) return;
+
+        const key = buildAnalysisKey(
           res.dataset,
           {},
           cockpit.numberSystem,
           cockpit.currencyOverride,
         );
-        setWorkerComputed({
-          key,
+        setWorkerProfile({
+          dataset: res.dataset,
           profile: res.profile,
+        });
+        setWorkerAnalysis({
+          dataset: res.dataset,
+          key,
           analysis: res.analysis,
         });
         setCustomDatasets((prev) => [res.dataset, ...prev.slice(0, 7)]);
@@ -449,6 +646,7 @@ export default function App() {
         setZeroStateOpen(false);
         setActiveTab('dashboard');
       } catch (err: unknown) {
+        if (workerGenRef.current !== myGen) return;
         setDiagnosticError({
           title: 'Could not parse pasted dataset',
           detail:
@@ -458,7 +656,9 @@ export default function App() {
           filename: fileName,
         });
       } finally {
-        setWorkerBusy({ active: false, label: '' });
+        if (workerGenRef.current === myGen) {
+          setWorkerBusy({ active: false, label: '' });
+        }
       }
     },
     [
@@ -470,9 +670,11 @@ export default function App() {
     ],
   );
 
-  const handleUpdateCell = (rowIndex: number, colIndex: number, newValue: string) => {
-    setWorkerComputed(null);
+  const handleUpdateCell = useCallback((rowIndex: number, colIndex: number, newValue: string) => {
     setActiveDataset((prev) => {
+      if ((prev.rows[rowIndex]?.[colIndex] ?? '') === newValue) {
+        return prev;
+      }
       const nextRows = prev.rows.slice();
       const targetRow = (nextRows[rowIndex] ?? []).slice();
       targetRow[colIndex] = newValue;
@@ -484,7 +686,7 @@ export default function App() {
       };
     });
     setIsModifiedFromBundled(true);
-  };
+  }, []);
 
   const handleApplyScenarioTweak = () => {
     const numCol =
@@ -495,15 +697,17 @@ export default function App() {
       profile.columns.find((c) => c.isNumeric && c.storageCode !== 'B');
     if (!numCol) return;
 
-    setWorkerComputed(null);
+    setWorkerProfile(null);
+    setWorkerAnalysis(null);
     setActiveDataset((prev) => {
       const nextRows = prev.rows.map((row, rIdx) => {
         const copy = row.slice();
-        const raw = copy[numCol.index] ?? '0';
-        const cleaned = Number(raw.replace(/[^0-9.-]/g, ''));
-        if (Number.isFinite(cleaned)) {
+        const raw = copy[numCol.index] ?? '';
+        const parsed = parseFinancialNumber(raw);
+        if (parsed && Number.isFinite(parsed.value)) {
           const factor = rIdx % 2 === 0 ? 1.24 : 0.81;
-          copy[numCol.index] = String(Math.round(cleaned * factor * 100) / 100);
+          const tweaked = Math.round(parsed.value * factor * 100) / 100;
+          copy[numCol.index] = parsed.isPercentage ? `${tweaked}%` : String(tweaked);
         }
         return copy;
       });
@@ -519,7 +723,11 @@ export default function App() {
   const handleResetBundled = () => {
     const found = BUNDLED_DATASETS.find((d) => d.id === selectedDatasetId);
     if (found) {
-      setWorkerComputed(null);
+      workerGenRef.current += 1;
+      setWorkerBusy({ active: false, label: '' });
+      setWorkerProfile(null);
+      setWorkerAnalysis(null);
+      setSlicerFilters({});
       setActiveDataset(parseDatasetText(found.csvText, found.name, found.id));
       setIsModifiedFromBundled(false);
     }
@@ -589,19 +797,27 @@ export default function App() {
           ),
       );
     }
-    setWorkerComputed(null);
+    workerGenRef.current += 1;
+    uploadedFilesRef.current.clear();
+    setWorkerBusy({ active: false, label: '' });
+    setWorkerProfile(null);
+    setWorkerAnalysis(null);
     setZeroStateOpen(false);
     setDiagnosticError(null);
     showBanner('Restored ColumnFolio browser workspace from JSON backup.');
   };
 
   const handleClearCache = () => {
+    workerGenRef.current += 1;
+    uploadedFilesRef.current.clear();
     clearCache();
     setCustomDatasets([]);
     const fallback = BUNDLED_DATASETS[0];
     setActiveDataset(parseDatasetText(fallback.csvText, fallback.name, fallback.id));
     setIsModifiedFromBundled(false);
-    setWorkerComputed(null);
+    setWorkerBusy({ active: false, label: '' });
+    setWorkerProfile(null);
+    setWorkerAnalysis(null);
     setDiagnosticError(null);
     setIngestWarnings([]);
     setZeroStateOpen(false);
@@ -794,8 +1010,10 @@ export default function App() {
                           <span className="truncate">{ds.name}</span>
                         </div>
                         <div className={`mt-0.5 font-mono text-[10px] tabular-nums ${mutedCls}`}>
-                          {ds.rows.length.toLocaleString()} rows · {ds.headers.length} cols ·{' '}
-                          {ds.sourceFormat}
+                          {ds.isTruncatedPreview && ds.originalRowCount
+                            ? `${ds.rows.length.toLocaleString()} / ${ds.originalRowCount.toLocaleString()} rows (Preview)`
+                            : `${ds.rows.length.toLocaleString()} rows`}{' '}
+                          · {ds.headers.length} cols · {ds.sourceFormat}
                         </div>
                       </button>
                     );
@@ -847,6 +1065,45 @@ export default function App() {
           className="relative z-10 flex-1 min-w-0 mx-auto w-full max-w-[1360px] px-3 sm:px-5 lg:px-6 py-4 flex flex-col justify-between"
         >
           <div className="space-y-4 min-w-0">
+            {/* Compact Open-Source Workbench Overview Strip */}
+            <section
+              aria-label="ColumnFolio open-source workbench overview"
+              className="no-print flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 border-b border-current/12 pb-3"
+            >
+              <div className="min-w-0 space-y-0.5">
+                <div
+                  className={`inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.06em] ${brassCls}`}
+                >
+                  <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                  <span>Open-Source Educational &amp; Research Project (MIT) · Browser-Local Workbench</span>
+                </div>
+                <p className={`text-xs leading-relaxed ${mutedCls}`}>
+                  Deterministic columnar profiling, WebAssembly math, 3D topology &amp; offline
+                  exports — zero uploads, zero login, and zero monetization.
+                </p>
+              </div>
+
+              <div className={`flex flex-wrap items-center gap-2 text-[11px] shrink-0 ${mutedCls}`}>
+                <span className="hidden xl:inline">Actively maintained · Suggestions:</span>
+                <a
+                  href={`mailto:${COLUMNFOLIO_CONTACT_EMAIL}?subject=${encodeURIComponent('ColumnFolio Suggestion / Improvement')}`}
+                  className={`inline-flex min-h-[28px] items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] font-medium transition-colors hover:opacity-90 whitespace-nowrap ${insetCls} ${brassCls}`}
+                >
+                  <Mail className="h-3 w-3 shrink-0" />
+                  <span>{COLUMNFOLIO_CONTACT_EMAIL}</span>
+                </a>
+                <a
+                  href={COLUMNFOLIO_GITHUB_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className={`inline-flex min-h-[28px] items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] font-medium transition-colors hover:opacity-90 whitespace-nowrap ${insetCls} ${mutedCls}`}
+                >
+                  <Code2 className="h-3 w-3 shrink-0" />
+                  <span>Source &amp; Fork (MIT)</span>
+                </a>
+              </div>
+            </section>
+
             {/* Compact Dataset Quick Switcher Strip (always accessible on desktop & 390px mobile) */}
             <div
               className={`no-print flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${cardCls}`}
@@ -964,6 +1221,91 @@ export default function App() {
                 </button>
               </div>
             )}
+
+            {/* Truncated LocalStorage Preview Disclosure Banner */}
+            {!workerBusy.active && !isZeroState && activeDataset.isTruncatedPreview && (
+              <div
+                role="status"
+                className={`no-print flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-lg border px-4 py-2.5 text-xs ${
+                  isDark
+                    ? 'border-[#f59e0b]/40 bg-[#221c12]/90 text-[#fde68a]'
+                    : 'border-[#d97706]/40 bg-[#fffbeb] text-[#92400e]'
+                }`}
+              >
+                <div className="flex items-start gap-2 min-w-0">
+                  <AlertTriangle className={`mt-0.5 h-4 w-4 shrink-0 ${warnCls}`} />
+                  <div className="min-w-0">
+                    <span className="font-semibold">
+                      Cached Preview ({activeDataset.rows.length.toLocaleString()} of{' '}
+                      {(activeDataset.originalRowCount ?? activeDataset.rows.length).toLocaleString()} rows)
+                    </span>
+                    <span className="opacity-90">
+                      {' '}
+                      — restored from browser storage cache. Drop the original file again for
+                      full-scale totals &amp; exports.
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => quickUploadRef.current?.click()}
+                  className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded border border-current/30 px-2.5 text-[11px] font-medium hover:opacity-85 whitespace-nowrap"
+                >
+                  <Upload className="h-3 w-3" />
+                  <span>Re-upload Original File</span>
+                </button>
+              </div>
+            )}
+
+            {/* Multi-Sheet Excel Workbook Switcher */}
+            {!workerBusy.active &&
+              !isZeroState &&
+              activeDataset.sheetNames &&
+              activeDataset.sheetNames.length > 1 && (
+                <div
+                  role="region"
+                  aria-label="Workbook sheet switcher"
+                  className={`no-print flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3.5 py-2 text-xs ${cardCls}`}
+                >
+                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                    <FileSpreadsheet className={`h-3.5 w-3.5 shrink-0 ${posCls}`} />
+                    <span className={`font-mono text-[10px] uppercase tracking-wider mr-1 ${mutedCls}`}>
+                      Workbook Sheets ({activeDataset.sheetNames.length}):
+                    </span>
+                    {activeDataset.sheetNames.map((sName) => {
+                      const isCurrent = sName === activeDataset.activeSheetName;
+                      const canSwitch = uploadedFilesRef.current.has(activeDataset.id);
+                      return (
+                        <button
+                          key={sName}
+                          type="button"
+                          disabled={!canSwitch && !isCurrent}
+                          title={
+                            canSwitch || isCurrent
+                              ? `View worksheet "${sName}"`
+                              : 'Re-upload original .xlsx file to switch sheets'
+                          }
+                          onClick={() => void handleSwitchWorkbookSheet(sName)}
+                          className={`h-7 rounded border px-2.5 font-mono text-[11px] transition-colors whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed ${
+                            isCurrent
+                              ? isDark
+                                ? 'border-[#c8a464] bg-[#c8a464]/16 text-[#c8a464] font-semibold'
+                                : 'border-[#8f6a2a] bg-[#8f6a2a]/12 text-[#8f6a2a] font-semibold'
+                              : `${insetCls} ${mutedCls} hover:opacity-90`
+                          }`}
+                        >
+                          {sName}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {!uploadedFilesRef.current.has(activeDataset.id) && (
+                    <span className={`text-[10.5px] ${mutedCls}`}>
+                      Re-upload .xlsx to switch sheets
+                    </span>
+                  )}
+                </div>
+              )}
 
             {/* Export / Local Action Status Banner */}
             {exportBanner && (
@@ -1144,7 +1486,12 @@ export default function App() {
                 )}
 
                 {activeTab === 'schema' && (
-                  <SchemaAtlasView profile={profile} darkMode={isDark} />
+                  <SchemaAtlasView
+                    profile={profile}
+                    darkMode={isDark}
+                    numberSystem={cockpit.numberSystem}
+                    currencyOverride={cockpit.currencyOverride}
+                  />
                 )}
 
                 {activeTab === 'ledger' && (
@@ -1153,6 +1500,8 @@ export default function App() {
                     profile={profile}
                     analysis={analysis}
                     darkMode={isDark}
+                    numberSystem={cockpit.numberSystem}
+                    currencyOverride={cockpit.currencyOverride}
                     isModifiedFromBundled={isModifiedFromBundled}
                     workerBusy={workerBusy.active}
                     onUploadFile={(f) => void handleUploadFile(f)}
@@ -1180,36 +1529,67 @@ export default function App() {
             )}
           </div>
 
-          {/* Compact MIT Open-Source, On-Device Privacy & Zero-Liability Footer */}
-          <footer className="no-print mt-10 border-t border-current/12 pt-4 pb-2 flex flex-col md:flex-row md:items-center justify-between gap-3 text-[11px]">
-            <p className={`max-w-[82ch] leading-relaxed ${mutedCls}`}>
-              <strong className={isDark ? 'text-[#f4efe6]' : 'text-[#181512]'}>
-                {COLUMNFOLIO_ON_DEVICE_BADGE}.
-              </strong>{' '}
-              {COLUMNFOLIO_ZERO_LIABILITY_FOOTER}
-            </p>
-            <div className="flex flex-wrap items-center gap-3 shrink-0 font-mono">
-              <a
-                href={`mailto:${COLUMNFOLIO_CONTACT_EMAIL}`}
-                className={`hover:underline ${brassCls}`}
-              >
-                {COLUMNFOLIO_CONTACT_EMAIL}
-              </a>
-              <a
-                href={COLUMNFOLIO_GITHUB_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                className={`hover:underline ${mutedCls}`}
-              >
-                GitHub (MIT)
-              </a>
-              <button
-                type="button"
-                onClick={() => setTermsOpen(true)}
-                className={`underline font-medium ${brassCls}`}
-              >
-                Terms &amp; Privacy
-              </button>
+          {/* Open-Source Community Banner & Zero-Liability Footer */}
+          <footer className="no-print mt-10 space-y-4 border-t border-current/12 pt-5 text-xs">
+            <div
+              className={`flex flex-wrap items-center justify-between gap-4 rounded-lg border px-4 py-3 ${insetCls}`}
+            >
+              <div className="max-w-[74ch] space-y-1">
+                <div className={`font-mono text-[10px] uppercase tracking-wider ${brassCls}`}>
+                  Open Source · Actively Maintained · Direct Suggestions Welcome
+                </div>
+                <p className={`text-[11px] leading-relaxed ${mutedCls}`}>
+                  ColumnFolio is an educational and research project released publicly under the MIT
+                  License so anyone can inspect, copy, or self-host it. Need a new diagnostic rule,
+                  formula fix, or workflow improvement? Email directly or open an issue — useful
+                  community requests are actively built and added.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                <a
+                  href={`mailto:${COLUMNFOLIO_CONTACT_EMAIL}?subject=${encodeURIComponent('ColumnFolio Feature Request / Feedback')}`}
+                  className={`inline-flex min-h-[28px] items-center gap-1.5 rounded border px-2.5 py-1 font-mono font-medium transition-colors hover:opacity-90 ${cardCls} ${brassCls}`}
+                >
+                  <Mail className="h-3.5 w-3.5 shrink-0" />
+                  <span>{COLUMNFOLIO_CONTACT_EMAIL}</span>
+                </a>
+                <a
+                  href={COLUMNFOLIO_ISSUES_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className={`inline-flex min-h-[28px] items-center gap-1.5 rounded border px-2.5 py-1 font-medium transition-colors hover:opacity-90 ${cardCls} ${mutedCls}`}
+                >
+                  <MessageSquarePlus className="h-3.5 w-3.5 shrink-0" />
+                  <span>Suggest Improvement</span>
+                </a>
+                <a
+                  href={COLUMNFOLIO_GITHUB_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className={`inline-flex min-h-[28px] items-center gap-1.5 rounded border px-2.5 py-1 font-medium transition-colors hover:opacity-90 ${cardCls} ${mutedCls}`}
+                >
+                  <Code2 className="h-3.5 w-3.5 shrink-0" />
+                  <span>GitHub (MIT)</span>
+                </a>
+              </div>
+            </div>
+
+            <div className={`flex flex-wrap items-start justify-between gap-4 leading-relaxed ${mutedCls}`}>
+              <p className="max-w-[82ch] text-[11px]">
+                <strong className={isDark ? 'text-[#f4efe6]' : 'text-[#181512]'}>
+                  {COLUMNFOLIO_ON_DEVICE_BADGE}.
+                </strong>{' '}
+                {COLUMNFOLIO_ZERO_LIABILITY_FOOTER}
+              </p>
+              <div className="flex shrink-0 items-center gap-4 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setTermsOpen(true)}
+                  className={`inline-flex min-h-[28px] items-center font-medium underline ${brassCls}`}
+                >
+                  Terms, MIT License &amp; Privacy
+                </button>
+              </div>
             </div>
           </footer>
         </main>

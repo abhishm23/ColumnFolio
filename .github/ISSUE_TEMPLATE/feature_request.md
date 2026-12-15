@@ -5,6 +5,8 @@ title: "[Suggestion] "
 labels: enhancement
 ---
 
+<!-- Prefer email without a GitHub account? Send suggestions directly to rulefolio@proton.me -->
+
 ### What would add value for you?
 <!-- Describe the dataset pattern, profiler check, visualization, or workflow improvement. -->
 

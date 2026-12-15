@@ -13,9 +13,11 @@ import {
 import { ChangeEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { formatMetricValue } from '../engine/formatters';
 import {
+  CurrencyDetected,
   DatasetProfile,
   DeterministicAnalysis,
   MillionRowBenchmarkResult,
+  NumberFormatSystem,
   ParsedDataset,
 } from '../engine/types';
 import { runMultiThreadedMillionRowBenchmark } from '../engine/wasmKernel';
@@ -26,6 +28,8 @@ interface LiveLedgerEngineViewProps {
   profile: DatasetProfile;
   analysis: DeterministicAnalysis;
   darkMode?: boolean;
+  numberSystem?: NumberFormatSystem;
+  currencyOverride?: 'AUTO' | CurrencyDetected;
   isModifiedFromBundled: boolean;
   workerBusy?: boolean;
   onUploadFile: (file: File) => void;
@@ -35,6 +39,108 @@ interface LiveLedgerEngineViewProps {
   onResetBundledDataset: () => void;
 }
 
+interface LedgerCellEditorProps {
+  rowIndex: number;
+  colIndex: number;
+  colName: string;
+  isNumeric: boolean;
+  value: string;
+  onCommit: (rowIndex: number, colIndex: number, nextValue: string) => void;
+}
+
+function LedgerCellEditor({
+  rowIndex,
+  colIndex,
+  colName,
+  isNumeric,
+  value,
+  onCommit,
+}: LedgerCellEditorProps) {
+  const [draft, setDraft] = useState(value);
+  const dirtyRef = useRef(false);
+  const draftRef = useRef(value);
+  const lastPropRef = useRef(value);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    lastPropRef.current = value;
+    if (!dirtyRef.current) {
+      setDraft(value);
+      draftRef.current = value;
+    }
+  }, [value]);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
+
+  const flush = () => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    if (dirtyRef.current) {
+      dirtyRef.current = false;
+      if (draftRef.current !== lastPropRef.current) {
+        onCommit(rowIndex, colIndex, draftRef.current);
+      }
+    }
+  };
+
+  const handleChange = (next: string) => {
+    setDraft(next);
+    draftRef.current = next;
+    dirtyRef.current = true;
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+    }
+    timerRef.current = window.setTimeout(() => {
+      flush();
+    }, 180);
+  };
+
+  const isMultiline = draft.includes('\n') || draft.includes('\r');
+  const baseCls = `w-full min-w-[96px] max-w-[240px] rounded bg-transparent px-1.5 py-1 hover:bg-current/[0.05] focus:bg-[var(--bg-inset)] focus:outline-none ${
+    isNumeric ? 'text-right font-mono tabular-nums' : 'text-left'
+  }`;
+
+  if (isMultiline) {
+    const lineCount = Math.min(4, Math.max(2, draft.split(/\r?\n/).length));
+    return (
+      <textarea
+        rows={lineCount}
+        value={draft}
+        title={draft}
+        aria-label={`Row ${rowIndex + 1} ${colName}`}
+        onChange={(e) => handleChange(e.target.value)}
+        onBlur={flush}
+        className={`${baseCls} whitespace-pre-wrap resize-y leading-snug`}
+      />
+    );
+  }
+
+  return (
+    <input
+      type="text"
+      value={draft}
+      title={draft}
+      aria-label={`Row ${rowIndex + 1} ${colName}`}
+      onChange={(e) => handleChange(e.target.value)}
+      onBlur={flush}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          flush();
+        }
+      }}
+      className={`${baseCls} truncate`}
+    />
+  );
+}
+
 const PAGE_SIZE = 100;
 
 export function LiveLedgerEngineView({
@@ -42,6 +148,8 @@ export function LiveLedgerEngineView({
   profile,
   analysis,
   darkMode = true,
+  numberSystem = 'indian-lakh-crore',
+  currencyOverride = 'AUTO',
   isModifiedFromBundled,
   workerBusy = false,
   onUploadFile,
@@ -51,7 +159,11 @@ export function LiveLedgerEngineView({
   onResetBundledDataset,
 }: LiveLedgerEngineViewProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const tableScrollRef = useRef<HTMLDivElement | null>(null);
+  const benchLockRef = useRef(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [hasHScroll, setHasHScroll] = useState(false);
+  const [canScrollRight, setCanScrollRight] = useState(false);
   const [page, setPage] = useState(0);
   const [pasteModalOpen, setPasteModalOpen] = useState(false);
   const [pastedText, setPastedText] = useState('');
@@ -97,6 +209,8 @@ export function LiveLedgerEngineView({
   };
 
   const handleRunMillionBenchmark = async () => {
+    if (benchLockRef.current || benchRunning) return;
+    benchLockRef.current = true;
     setBenchRunning(true);
     setBenchProgress(5);
     try {
@@ -105,10 +219,24 @@ export function LiveLedgerEngineView({
       );
       setBenchResult(res);
     } finally {
+      benchLockRef.current = false;
       setBenchRunning(false);
       setBenchProgress(100);
     }
   };
+
+  const benchCurrency: CurrencyDetected =
+    currencyOverride !== 'AUTO' ? currencyOverride : 'INR';
+  const fmtBenchStat = (
+    sc: MillionRowBenchmarkResult['sampleColumns'][number],
+    val: number,
+  ) =>
+    formatMetricValue(val, {
+      currency: sc.storageCode === 'M' ? benchCurrency : 'NONE',
+      system: numberSystem,
+      isRatio: sc.storageCode === 'R',
+      compact: true,
+    });
 
   const matchingIndices = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -126,6 +254,24 @@ export function LiveLedgerEngineView({
   const safePage = Math.min(page, totalPages - 1);
   const startIdx = safePage * PAGE_SIZE;
   const pageIndices = matchingIndices.slice(startIdx, startIdx + PAGE_SIZE);
+
+  useEffect(() => {
+    const el = tableScrollRef.current;
+    if (!el) return;
+    const syncScroll = () => {
+      const overflow = el.scrollWidth > el.clientWidth + 2;
+      setHasHScroll(overflow);
+      setCanScrollRight(overflow && el.scrollLeft + el.clientWidth < el.scrollWidth - 4);
+    };
+    syncScroll();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(syncScroll) : null;
+    ro?.observe(el);
+    window.addEventListener('resize', syncScroll);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', syncScroll);
+    };
+  }, [dataset.id, profile.columns.length, safePage]);
 
   const cardCls = darkMode
     ? 'border-[#c8a464]/20 bg-[#1a1816]/94 text-[#f4efe6]'
@@ -290,9 +436,10 @@ export function LiveLedgerEngineView({
               <span className={mutedCls}>Row Scale</span>
               <select
                 value={benchTargetRows}
+                disabled={benchRunning}
                 onChange={(e) => setBenchTargetRows(Number(e.target.value))}
                 aria-label="Benchmark row count"
-                className={`h-8 rounded-md border px-2 font-mono text-xs tabular-nums ${insetCls}`}
+                className={`h-8 rounded-md border px-2 font-mono text-xs tabular-nums disabled:opacity-50 ${insetCls}`}
               >
                 <option value={1_000_000}>1,000,000 rows</option>
                 <option value={5_000_000}>5,000,000 rows</option>
@@ -302,8 +449,10 @@ export function LiveLedgerEngineView({
 
             <MagneticButton
               disabled={benchRunning}
+              aria-disabled={benchRunning}
+              aria-busy={benchRunning}
               onClick={handleRunMillionBenchmark}
-              className={`inline-flex h-8 items-center gap-1.5 rounded-md px-3.5 text-xs font-semibold whitespace-nowrap disabled:opacity-50 ${primaryCtaCls}`}
+              className={`inline-flex h-8 items-center gap-1.5 rounded-md px-3.5 text-xs font-semibold whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed disabled:pointer-events-none ${primaryCtaCls}`}
             >
               <Play className="w-3.5 h-3.5 shrink-0" />
               <span>{benchRunning ? `Profiling (${benchProgress}%)...` : 'Run Parallel Benchmark'}</span>
@@ -317,13 +466,22 @@ export function LiveLedgerEngineView({
               <div>
                 <span className={mutedCls}>Rows Profiled</span>
                 <div className="font-mono text-base font-semibold tabular-nums">
-                  {benchResult.totalRows.toLocaleString()}
+                  {formatMetricValue(benchResult.totalRows, {
+                    currency: 'NONE',
+                    system: numberSystem,
+                    compact: false,
+                  })}
                 </div>
               </div>
               <div>
                 <span className={mutedCls}>Throughput</span>
                 <div className={`font-mono text-base font-semibold tabular-nums ${posCls}`}>
-                  {benchResult.rowsPerSecond.toLocaleString()} rows/s
+                  {formatMetricValue(benchResult.rowsPerSecond, {
+                    currency: 'NONE',
+                    system: numberSystem,
+                    compact: true,
+                  })}{' '}
+                  rows/s
                 </div>
               </div>
               <div>
@@ -365,20 +523,13 @@ export function LiveLedgerEngineView({
                       <td className={`py-1.5 px-3 ${brassCls}`}>{sc.storageCode}</td>
                       <td className={`py-1.5 px-3 font-sans ${mutedCls}`}>{sc.numericBehavior}</td>
                       <td className="py-1.5 px-3 text-right">
-                        {formatMetricValue(sc.mean, {
-                          currency: sc.storageCode === 'M' ? 'INR' : 'NONE',
-                          isRatio: sc.storageCode === 'R',
-                        })}
+                        {fmtBenchStat(sc, sc.mean)}
                       </td>
                       <td className="py-1.5 px-3 text-right">
-                        {formatMetricValue(sc.stdDev, {
-                          currency: sc.storageCode === 'M' ? 'INR' : 'NONE',
-                          isRatio: sc.storageCode === 'R',
-                        })}
+                        {fmtBenchStat(sc, sc.stdDev)}
                       </td>
                       <td className={`py-1.5 pl-3 text-right ${mutedCls}`}>
-                        {formatMetricValue(sc.min, { compact: true })} →{' '}
-                        {formatMetricValue(sc.max, { compact: true })}
+                        {fmtBenchStat(sc, sc.min)} → {fmtBenchStat(sc, sc.max)}
                       </td>
                     </tr>
                   ))}
@@ -445,7 +596,40 @@ export function LiveLedgerEngineView({
           </div>
         </div>
 
-        <div className="overflow-x-auto max-h-[440px]">
+        {hasHScroll && (
+          <div
+            className={`px-4 py-1.5 border-b border-current/10 flex items-center justify-between gap-2 text-[11px] font-mono ${insetCls} ${mutedCls}`}
+          >
+            <span>
+              {canScrollRight
+                ? `Scroll horizontally for remaining columns (${profile.columns.length} cols) →`
+                : `Showing rightmost columns (${profile.columns.length} total) · Scroll left ←`}
+            </span>
+            {canScrollRight && (
+              <button
+                type="button"
+                onClick={() => {
+                  const el = tableScrollRef.current;
+                  if (el) el.scrollBy({ left: 260, behavior: 'smooth' });
+                }}
+                className={`underline shrink-0 ${brassCls}`}
+              >
+                Scroll →
+              </button>
+            )}
+          </div>
+        )}
+
+        <div
+          ref={tableScrollRef}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            const overflow = el.scrollWidth > el.clientWidth + 2;
+            setHasHScroll(overflow);
+            setCanScrollRight(overflow && el.scrollLeft + el.clientWidth < el.scrollWidth - 4);
+          }}
+          className="overflow-x-auto max-h-[440px]"
+        >
           <table className="w-full text-left border-collapse text-xs">
             <thead className={`sticky top-0 z-10 border-b border-current/15 ${insetCls}`}>
               <tr>
@@ -489,18 +673,15 @@ export function LiveLedgerEngineView({
                       {profile.columns.map((col) => {
                         const cellVal = cells[col.index] ?? '';
                         return (
-                          <td key={col.index} className="py-1 px-2 max-w-[220px]">
-                            <input
-                              type="text"
+                          <td key={col.index} className="py-1 px-2 max-w-[240px] align-top">
+                            <LedgerCellEditor
+                              key={`${dataset.id}-${originalIdx}-${col.index}`}
+                              rowIndex={originalIdx}
+                              colIndex={col.index}
+                              colName={col.name}
+                              isNumeric={col.isNumeric}
                               value={cellVal}
-                              title={cellVal}
-                              aria-label={`Row ${originalIdx + 1} ${col.name}`}
-                              onChange={(e) => onUpdateCell(originalIdx, col.index, e.target.value)}
-                              className={`w-full min-w-[92px] max-w-[220px] truncate rounded bg-transparent px-1.5 py-1 hover:bg-current/[0.05] focus:bg-[var(--bg-inset)] focus:outline-none ${
-                                col.isNumeric
-                                  ? 'text-right font-mono tabular-nums'
-                                  : 'text-left'
-                              }`}
+                              onCommit={onUpdateCell}
                             />
                           </td>
                         );

@@ -1,6 +1,7 @@
 import {
   Check,
   ChevronDown,
+  Code2,
   Database,
   Download,
   FileCode2,
@@ -8,6 +9,7 @@ import {
   FileText,
   Globe,
   Lock,
+  Mail,
   Menu,
   Moon,
   ShieldCheck,
@@ -19,7 +21,11 @@ import {
 import { motion } from 'motion/react';
 import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import type { WorkspaceTab } from '../lib/browserWorkspace';
-import { COLUMNFOLIO_ON_DEVICE_BADGE } from './TermsModal';
+import {
+  COLUMNFOLIO_CONTACT_EMAIL,
+  COLUMNFOLIO_GITHUB_URL,
+  COLUMNFOLIO_ON_DEVICE_BADGE,
+} from './TermsModal';
 
 interface ColumnFolioHeaderProps {
   activeTab: WorkspaceTab;
@@ -414,9 +420,39 @@ export function ColumnFolioHeader({
                     </span>
                   </div>
                 )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-current/12 pt-2.5 text-[10px]">
+                  <a
+                    href={`mailto:${COLUMNFOLIO_CONTACT_EMAIL}?subject=${encodeURIComponent('ColumnFolio Feedback / Issue')}`}
+                    className={`inline-flex items-center gap-1 font-mono hover:underline ${brassCls}`}
+                  >
+                    <Mail className="h-3 w-3 shrink-0" />
+                    <span>{COLUMNFOLIO_CONTACT_EMAIL}</span>
+                  </a>
+                  <a
+                    href={COLUMNFOLIO_GITHUB_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className={`inline-flex items-center gap-1 font-mono hover:underline ${mutedCls}`}
+                  >
+                    <Code2 className="h-3 w-3 shrink-0" />
+                    <span>GitHub (MIT)</span>
+                  </a>
+                </div>
               </div>
             )}
           </div>
+
+          <a
+            href={COLUMNFOLIO_GITHUB_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="Open ColumnFolio source code on GitHub"
+            title="ColumnFolio GitHub Repository (MIT)"
+            className={`hidden xl:inline-flex h-8 w-8 items-center justify-center rounded-md border transition-colors hover:opacity-85 ${insetCls} ${mutedCls}`}
+          >
+            <Code2 className="h-3.5 w-3.5" />
+          </a>
 
           {/* Theme Ripple Toggle */}
           <button
@@ -535,7 +571,7 @@ export function ColumnFolioHeader({
           {/* Terms Modal Trigger */}
           <button
             type="button"
-            aria-label="Open MIT Terms and On-Device Privacy"
+            aria-label="Open MIT Terms, On-Device Privacy, and Contact"
             onClick={onOpenTerms}
             className={`hidden sm:inline-flex h-8 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors whitespace-nowrap ${insetCls}`}
           >

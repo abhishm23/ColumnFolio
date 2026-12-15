@@ -24,6 +24,13 @@ import {
   ParsedDataset,
 } from "./types";
 
+const ARCHETYPE_LABELS: Record<string, string> = {
+  "bridge-led-executive": "Bridge-Led Margin & Variance Layout",
+  "horizon-stress-workbench": "Horizon & Buffer Trajectory Layout",
+  "concentration-audit-grid": "Concentration & Diagnostic Grid",
+  "spatial-topology-first": "3D Spatial Topology Lead",
+};
+
 function serializeSafeInlineJson(payload: unknown): string {
   return JSON.stringify(payload)
     .replace(/</g, "\\u003c")
@@ -41,23 +48,33 @@ export function generateStandaloneDashboardHtml(
 ): string {
   const palette = THEME_PRESETS[cockpit.themePreset] ?? THEME_PRESETS["archival-noir"];
   const typo = TYPOGRAPHY_PRESETS[cockpit.typography] ?? TYPOGRAPHY_PRESETS["geist-editorial"];
-  const accent = cockpit.accentHex || palette.accentHex;
+  const rawAccent = (cockpit.accentHex || "").trim();
+  const accent = /^#[0-9a-fA-F]{3,8}$/.test(rawAccent) ? rawAccent : palette.accentHex;
   const title = cockpit.customTitle.trim() || `${dataset.name} — ColumnFolio Ledger`;
   const subtitle =
     cockpit.customSubtitle.trim() ||
     `${analysis.primaryProblem.atlasCode} · ${analysis.primaryProblem.executiveQuestion}`;
   const effectiveCurrency =
     cockpit.currencyOverride !== "AUTO" ? cockpit.currencyOverride : profile.detectedCurrency;
+  const bridgeCurrency = analysis.bridgeCurrency ?? effectiveCurrency;
+  const horizonCurrency = analysis.horizonCurrency ?? effectiveCurrency;
+  const paretoCurrency = analysis.paretoCurrency ?? effectiveCurrency;
+
+  const rawArchetype =
+    cockpit.layoutOverride === "auto-fingerprint"
+      ? analysis.layoutArchetype
+      : cockpit.layoutOverride;
+  const archetypeLabel = ARCHETYPE_LABELS[rawArchetype] ?? "Analytical Workbench";
 
   const embeddedPayload = {
     title,
     subtitle,
     fingerprintHash: analysis.fingerprintHash,
-    layoutArchetype:
-      cockpit.layoutOverride === "auto-fingerprint"
-        ? analysis.layoutArchetype
-        : cockpit.layoutOverride,
+    layoutArchetype: archetypeLabel,
     currencySym: currencySymbol(effectiveCurrency),
+    bridgeCurrencySym: currencySymbol(bridgeCurrency),
+    horizonCurrencySym: currencySymbol(horizonCurrency),
+    paretoCurrencySym: currencySymbol(paretoCurrency),
     numberSystem: cockpit.numberSystem,
     headers: dataset.headers,
     rows: dataset.rows.slice(0, 600),
@@ -337,6 +354,8 @@ export function generateStandaloneDashboardHtml(
       flex-wrap: wrap;
       gap: 8px;
     }
+    .footer-note a { color: var(--accent); text-decoration: none; }
+    .footer-note a:hover { text-decoration: underline; }
     @media (max-width: 640px) {
       .topbar { padding: 12px 16px; }
       .container { padding: 16px; }
@@ -364,7 +383,7 @@ export function generateStandaloneDashboardHtml(
 
   <main class="container">
     <section id="executive-summary">
-      <div class="hero-meta">Fingerprint ${escapeHtml(analysis.fingerprintHash)} · Archetype ${escapeHtml(embeddedPayload.layoutArchetype)} · ${dataset.rows.length.toLocaleString()} Rows · 100% Browser-Local</div>
+      <div class="hero-meta">Fingerprint ${escapeHtml(analysis.fingerprintHash)} · ${escapeHtml(ARCHETYPE_LABELS[embeddedPayload.layoutArchetype] ?? "Analytical Workbench")} · ${dataset.rows.length.toLocaleString()} Rows · 100% Browser-Local</div>
       <h1>${escapeHtml(title)}</h1>
       <p class="subtitle">${escapeHtml(subtitle)}</p>
     </section>
@@ -440,7 +459,7 @@ export function generateStandaloneDashboardHtml(
 
     <footer class="footer-note">
       <span>${escapeHtml(COLUMNFOLIO_EXPORT_FOOTER)}</span>
-      <span>Zero External Network Calls · MIT Open Source</span>
+      <span>Zero External Network Calls · MIT Open Source · <a href="mailto:rulefolio@proton.me">rulefolio@proton.me</a> · github.com/abhishm23/ColumnFolio</span>
     </footer>
   </main>
 
@@ -466,7 +485,7 @@ export function generateStandaloneDashboardHtml(
       if (!s) return '';
       const trimmed = s.trim();
       let safe = s;
-      if (!/^[+-]?\\d+(?:\\.\\d+)?%?$/.test(trimmed)) {
+      if (!/^[+-]?(?:\\d+(?:\\.\\d+)?|\\.\\d+)(?:[eE][+-]?\\d+)?%?$/.test(trimmed)) {
         const trimmedStart = s.trimStart();
         if (/^[=+\\-@\\t\\r]/.test(s) || /^[=+\\-@\\t\\r]/.test(trimmedStart)) {
           safe = "'" + s;
@@ -486,8 +505,8 @@ export function generateStandaloneDashboardHtml(
     }
     function hideTip() { tip.style.opacity = '0'; }
 
-    function fmtNum(v) {
-      const sym = DATA.currencySym || '';
+    function fmtNum(v, symOverride) {
+      const sym = symOverride !== undefined ? symOverride : (DATA.currencySym || '');
       const abs = Math.abs(v);
       const sign = v < 0 ? '-' : '';
       if (DATA.numberSystem === 'indian-lakh-crore') {
@@ -581,7 +600,7 @@ export function generateStandaloneDashboardHtml(
         const top = Math.min(y0, y1);
         const h = Math.max(3, Math.abs(y1 - y0));
         const lbl = s.label.length > 13 ? s.label.slice(0, 12) + '…' : s.label;
-        rects += '<g class="bstep" data-label="' + esc(s.label) + '" data-val="' + esc(fmtNum(s.value)) + '" data-det="' + esc(s.detail) + '">' +
+        rects += '<g class="bstep" data-label="' + esc(s.label) + '" data-val="' + esc(fmtNum(s.value, DATA.bridgeCurrencySym)) + '" data-det="' + esc(s.detail) + '">' +
           '<rect x="' + x.toFixed(1) + '" y="' + top.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + h.toFixed(1) + '" rx="3" fill="' + fill + '" />' +
           '<text x="' + (x + bw / 2).toFixed(1) + '" y="' + (H - 28) + '" text-anchor="middle" font-size="10" fill="currentColor" opacity="0.78">' + esc(lbl) + '</text>' +
         '</g>';
@@ -617,7 +636,7 @@ export function generateStandaloneDashboardHtml(
           pts.push(cx.toFixed(1) + ',' + yOf(p.secondary).toFixed(1));
         }
         const lbl = p.xLabel.length > 10 ? p.xLabel.slice(0, 9) + '…' : p.xLabel;
-        bars += '<g class="hpt" data-x="' + esc(p.xLabel) + '" data-p="' + esc(fmtNum(p.primary)) + '" data-s="' + esc(fmtNum(p.secondary || 0)) + '">' +
+        bars += '<g class="hpt" data-x="' + esc(p.xLabel) + '" data-p="' + esc(fmtNum(p.primary, DATA.horizonCurrencySym)) + '" data-s="' + esc(fmtNum(p.secondary || 0, DATA.horizonCurrencySym)) + '">' +
           '<rect x="' + (cx - bw / 2).toFixed(1) + '" y="' + yP.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + hP.toFixed(1) + '" rx="2" fill="' + tc.accent + '" fill-opacity="0.85" />' +
           (i % Math.ceil(ser.length / 7) === 0 ? '<text x="' + cx.toFixed(1) + '" y="' + (H - 22) + '" text-anchor="middle" font-size="10" fill="currentColor" opacity="0.75">' + esc(lbl) + '</text>' : '') +
         '</g>';
@@ -636,7 +655,11 @@ export function generateStandaloneDashboardHtml(
       if (!items.length) return;
       const tc = themeColors();
       const W = 560, H = 280, padL = 52, padR = 36, padT = 22, padB = 54;
-      const maxV = Math.max(1, ...items.map(d => Math.abs(d.primaryValue)));
+      let maxV = 1;
+      for (let i = 0; i < items.length; i++) {
+        const av = Math.abs(items[i].primaryValue);
+        if (av > maxV) maxV = av;
+      }
       const stepW = (W - padL - padR) / items.length;
       const bw = Math.max(14, stepW * 0.56);
       let bars = '', linePts = [];
@@ -647,7 +670,7 @@ export function generateStandaloneDashboardHtml(
         const cy = padT + (1 - d.cumulativeSharePct / 100) * (H - padT - padB);
         linePts.push(cx.toFixed(1) + ',' + cy.toFixed(1));
         const lbl = d.entity.length > 10 ? d.entity.slice(0, 9) + '…' : d.entity;
-        bars += '<g class="ppt" data-e="' + esc(d.entity) + '" data-v="' + esc(fmtNum(d.primaryValue)) + '" data-c="' + esc(d.cumulativeSharePct.toFixed(1)) + '%">' +
+        bars += '<g class="ppt" data-e="' + esc(d.entity) + '" data-v="' + esc(fmtNum(d.primaryValue, DATA.paretoCurrencySym)) + '" data-c="' + esc(d.cumulativeSharePct.toFixed(1)) + '%">' +
           '<rect x="' + (cx - bw / 2).toFixed(1) + '" y="' + y.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + h.toFixed(1) + '" rx="3" fill="' + tc.accent + '" />' +
           '<circle cx="' + cx.toFixed(1) + '" cy="' + cy.toFixed(1) + '" r="3.5" fill="' + tc.warn + '" />' +
           '<text x="' + cx.toFixed(1) + '" y="' + (H - 24) + '" text-anchor="middle" font-size="10" fill="currentColor" opacity="0.75">' + esc(lbl) + '</text>' +
@@ -688,7 +711,11 @@ export function generateStandaloneDashboardHtml(
       if (!pts.length) return;
       const nx = Math.max(1, DATA.spatial3D.xCategories.length);
       const nz = Math.max(1, DATA.spatial3D.zCategories.length);
-      const maxY = Math.max(1, ...pts.map(p => Math.abs(p.yValue)));
+      let maxY = 1;
+      for (let i = 0; i < pts.length; i++) {
+        const ay = Math.abs(pts[i].yValue);
+        if (ay > maxY) maxY = ay;
+      }
 
       const sorted = pts.map(p => {
         const wx = (p.xIndex - (nx - 1) / 2) * 0.85;

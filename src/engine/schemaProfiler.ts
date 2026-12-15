@@ -38,6 +38,68 @@ function normalizeHeader(name: string): string {
     .replace(/^_+|_+$/g, '');
 }
 
+const MAX_EXACT_CARDINALITY = 200_000;
+const HLL_REGISTERS = 2048;
+
+function hllAdd(regs: Uint8Array, val: string): void {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < val.length; i++) {
+    const ch = val.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  const idx = (h1 >>> 0) >>> 21; // 11 bits -> 0..2047
+  const w = ((h1 << 11) | ((h2 >>> 0) >>> 21)) >>> 0;
+  const rho = w === 0 ? 32 : Math.clz32(w) + 1;
+  if (rho > regs[idx]) {
+    regs[idx] = rho;
+  }
+}
+
+function hllEstimate(regs: Uint8Array): number {
+  const m = HLL_REGISTERS;
+  const alphaM2 = (0.7213 / (1 + 1.079 / m)) * m * m;
+  let sum = 0;
+  let zeros = 0;
+  for (let i = 0; i < m; i++) {
+    const r = regs[i];
+    if (r === 0) zeros++;
+    sum += 2 ** -r;
+  }
+  let est = alphaM2 / sum;
+  if (est <= 2.5 * m && zeros > 0) {
+    est = m * Math.log(m / zeros);
+  }
+  return Math.round(est);
+}
+
+function extractTopCategories(
+  freqMap: Map<string, number>,
+  validCount: number,
+  limit = 6,
+): CategoryFrequency[] {
+  const top: [string, number][] = [];
+  for (const [val, count] of freqMap.entries()) {
+    if (
+      top.length < limit ||
+      count > top[top.length - 1][1] ||
+      (count === top[top.length - 1][1] && val.localeCompare(top[top.length - 1][0]) < 0)
+    ) {
+      top.push([val, count]);
+      top.sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+      if (top.length > limit) top.pop();
+    }
+  }
+  return top.map(([value, count]) => ({
+    value,
+    count,
+    share: validCount > 0 ? count / validCount : 0,
+  }));
+}
+
 /**
  * Deterministic FNV-1a 32-bit hex hash used to compute structural fingerprints
  * so identical datasets yield identical dashboard specs and tweaked datasets
@@ -168,14 +230,15 @@ export function profileDataset(dataset: ParsedDataset): DatasetProfile {
     };
 
     const freqMap = new Map<string, number>();
+    let hllRegs: Uint8Array | null = null;
     const sampleValues: string[] = [];
-    const numericBuffer = new Float64Array(rowCount);
+    let numericBuffer: Float64Array | null = null;
 
     for (let r = 0; r < rowCount; r++) {
       const raw = dataset.rows[r][c] ?? '';
       if (isNullLike(raw)) {
         nullCount++;
-        numericBuffer[r] = Number.NaN;
+        if (numericBuffer) numericBuffer[r] = Number.NaN;
         continue;
       }
 
@@ -186,21 +249,34 @@ export function profileDataset(dataset: ParsedDataset): DatasetProfile {
         sampleValues.push(trimmed);
       }
 
-      freqMap.set(trimmed, (freqMap.get(trimmed) ?? 0) + 1);
+      const existingFreq = freqMap.get(trimmed);
+      if (existingFreq !== undefined) {
+        freqMap.set(trimmed, existingFreq + 1);
+      } else if (freqMap.size < MAX_EXACT_CARDINALITY) {
+        freqMap.set(trimmed, 1);
+      } else {
+        if (!hllRegs) {
+          hllRegs = new Uint8Array(HLL_REGISTERS);
+          for (const existingKey of freqMap.keys()) {
+            hllAdd(hllRegs, existingKey);
+          }
+        }
+        hllAdd(hllRegs, trimmed);
+      }
 
       if (isIsoTimestamp(trimmed)) {
         timestampCount++;
-        numericBuffer[r] = Number.NaN;
+        if (numericBuffer) numericBuffer[r] = Number.NaN;
         continue;
       }
       if (isIsoDateOnly(trimmed)) {
         dateCount++;
-        numericBuffer[r] = Number.NaN;
+        if (numericBuffer) numericBuffer[r] = Number.NaN;
         continue;
       }
       if (isPeriodMonth(trimmed)) {
         periodCount++;
-        numericBuffer[r] = Number.NaN;
+        if (numericBuffer) numericBuffer[r] = Number.NaN;
         continue;
       }
 
@@ -211,6 +287,10 @@ export function profileDataset(dataset: ParsedDataset): DatasetProfile {
         integerTokenCount++;
         const bv = lower === 'true' || lower === 'yes' ? 1 : 0;
         if (bv === 0) zeroCount++;
+        if (!numericBuffer) {
+          numericBuffer = new Float64Array(rowCount);
+          if (r > 0) numericBuffer.fill(Number.NaN, 0, r);
+        }
         numericBuffer[r] = bv;
         continue;
       }
@@ -232,8 +312,12 @@ export function profileDataset(dataset: ParsedDataset): DatasetProfile {
         if (Math.abs(v) < 1e-12) {
           zeroCount++;
         }
+        if (!numericBuffer) {
+          numericBuffer = new Float64Array(rowCount);
+          if (r > 0) numericBuffer.fill(Number.NaN, 0, r);
+        }
         numericBuffer[r] = v;
-      } else {
+      } else if (numericBuffer) {
         numericBuffer[r] = Number.NaN;
       }
     }
@@ -259,22 +343,18 @@ export function profileDataset(dataset: ParsedDataset): DatasetProfile {
       }
     }
 
-    const distinctCount = freqMap.size;
-    const uniquenessRatio = validCount > 0 ? distinctCount / validCount : 0;
+    const distinctCount = hllRegs
+      ? Math.max(freqMap.size, hllEstimate(hllRegs))
+      : freqMap.size;
+    const uniquenessRatio = validCount > 0 ? Math.min(1, distinctCount / validCount) : 0;
 
-    // Top categories
-    const topCategories: CategoryFrequency[] = Array.from(freqMap.entries())
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-      .slice(0, 6)
-      .map(([value, count]) => ({
-        value,
-        count,
-        share: validCount > 0 ? count / validCount : 0,
-      }));
+    // Top categories (O(N) scan without sorting >200k entries)
+    const topCategories = extractTopCategories(freqMap, validCount, 6);
 
     // Determine if column is genuinely numeric vs key/date/category
     const isMostlyTimestamp = validCount > 0 && timestampCount / validCount >= 0.85;
     const isMostlyDate = validCount > 0 && dateCount / validCount >= 0.85;
+    const isMostlyTemporal = validCount > 0 && (timestampCount + dateCount) / validCount >= 0.85;
     const isMostlyPeriod = validCount > 0 && periodCount / validCount >= 0.85;
     const isMostlyNumeric = validCount > 0 && numericValidCount / validCount >= 0.85;
 
@@ -313,25 +393,19 @@ export function profileDataset(dataset: ParsedDataset): DatasetProfile {
     } else if (isMostlyDate) {
       storageCode = 'D';
       functionalRole = 'Time Anchor';
+    } else if (isMostlyTemporal) {
+      storageCode = timestampCount > 0 ? 'T' : 'D';
+      functionalRole = 'Time Anchor';
     } else if (isMostlyPeriod) {
       storageCode = 'S';
       functionalRole = 'Time Anchor';
     } else if ((keyNameMatch && (!isMostlyNumeric || uniquenessRatio >= 0.5 || leadingZeroCount > 0)) || isLeadingZeroIdentifier) {
       storageCode = 'K';
       functionalRole = uniquenessRatio >= 0.98 ? 'Primary / Entity Key' : 'Foreign / Hierarchy Key';
-    } else if (isMostlyNumeric) {
-      // Extract dense valid Float64Array and run through WebAssembly kernel!
-      const dense = new Float64Array(numericValidCount);
-      let ptr = 0;
-      for (let r = 0; r < rowCount; r++) {
-        const v = numericBuffer[r];
-        if (!Number.isNaN(v)) {
-          dense[ptr++] = v;
-        }
-      }
+    } else if (isMostlyNumeric && numericBuffer) {
       dataset.numericColumnsCache.set(c, numericBuffer);
 
-      const wasmStats = wasmEngine.profileFloat64Column(dense);
+      const wasmStats = wasmEngine.profileFloat64Column(numericBuffer);
       sum = wasmStats.sum;
       mean = wasmStats.mean;
       stdDev = wasmStats.stdDev;
@@ -341,7 +415,19 @@ export function profileDataset(dataset: ParsedDataset): DatasetProfile {
       monotonicRatio =
         wasmStats.count > 1 ? wasmStats.nonDecreasingSteps / (wasmStats.count - 1) : 0;
 
-      const sorted = Float64Array.from(dense).sort();
+      const sorted = new Float64Array(wasmStats.count);
+      if (wasmStats.count === rowCount) {
+        sorted.set(numericBuffer);
+      } else {
+        let ptr = 0;
+        for (let r = 0; r < rowCount; r++) {
+          const v = numericBuffer[r];
+          if (Number.isFinite(v)) {
+            sorted[ptr++] = v;
+          }
+        }
+      }
+      sorted.sort();
       p10 = quantileSorted(sorted, 0.1);
       p25 = quantileSorted(sorted, 0.25);
       median = quantileSorted(sorted, 0.5);
@@ -352,8 +438,8 @@ export function profileDataset(dataset: ParsedDataset): DatasetProfile {
       const lowFence = p25 - 1.5 * iqr;
       const highFence = p75 + 1.5 * iqr;
       let m3 = 0;
-      for (let i = 0; i < dense.length; i++) {
-        const v = dense[i];
+      for (let i = 0; i < sorted.length; i++) {
+        const v = sorted[i];
         if (iqr > 0 && (v < lowFence || v > highFence)) {
           outlierCount++;
         }
@@ -362,7 +448,7 @@ export function profileDataset(dataset: ParsedDataset): DatasetProfile {
           m3 += z * z * z;
         }
       }
-      skewness = dense.length > 2 && stdDev > 1e-12 ? m3 / dense.length : 0;
+      skewness = sorted.length > 2 && stdDev > 1e-12 ? m3 / sorted.length : 0;
 
       const allIntegers = integerTokenCount === numericValidCount;
       const isBinary01 =
@@ -378,7 +464,7 @@ export function profileDataset(dataset: ParsedDataset): DatasetProfile {
         isNumeric = true;
       } else {
         isNumeric = true;
-        histogram = buildHistogram(dense, min, max, 10);
+        histogram = buildHistogram(sorted, min, max, 10);
 
         const isRatioName =
           /(^|_)(rate|pct|percent|ratio|share|margin_pct|yield|allocation|factor|year_part|discount_pct|commission_pct|occupancy|churn_rate|conversion|dscr|otif_rate)($|_)/.test(
@@ -390,7 +476,12 @@ export function profileDataset(dataset: ParsedDataset): DatasetProfile {
             norm,
           );
         const isStockSnapshotName =
-          /(^|_)(closing|opening|balance|on_hand|book|counted|held|reserved|buffer|floor|floor_inr|blocked_inr|principal_out|arr_ending|mrr_closing|mrr_opening|cumulative|running)($|_)/.test(
+          /(^|_)(closing|opening|balance|on_hand|stock_level|ending|book_stock|counted|held|reserved|buffer|floor|floor_inr|blocked_inr|principal_out|arr_ending|mrr_closing|mrr_opening|cumulative|running)($|_)/.test(
+            norm,
+          ) || /(opening|closing|ending)_(qty|stock|cash|balance|mrr|arr|inr)/.test(norm);
+        const isExplicitFlowName =
+          !isStockSnapshotName &&
+          /(^|_)(received|issued|inflow|outflow|purchased|sold|sales|revenue|spend|expense|cost|cogs|debit|credit|delta|change|qty|quantity|units|amount|metric|value|score|count)($|_)/.test(
             norm,
           );
         const isMoneyName =
@@ -404,7 +495,13 @@ export function profileDataset(dataset: ParsedDataset): DatasetProfile {
           );
 
         const isStrictlyMonotonic =
-          dense.length >= 6 && monotonicRatio >= 0.96 && max > min && !isRatioName && !isUnitRateName;
+          sorted.length >= 8 &&
+          monotonicRatio >= 0.985 &&
+          max > min &&
+          isMoneyName &&
+          !isExplicitFlowName &&
+          !isRatioName &&
+          !isUnitRateName;
 
         if (isIndexName && min >= 15 && max <= 1000) {
           storageCode = 'R';
@@ -445,7 +542,7 @@ export function profileDataset(dataset: ParsedDataset): DatasetProfile {
           }
         } else {
           storageCode = allIntegers && max - min < 5000 && !norm.includes('qty') && !norm.includes('kwh') && !norm.includes('hour') ? 'N' : 'Q';
-          if (isStockSnapshotName || isStrictlyMonotonic) {
+          if (isStockSnapshotName) {
             functionalRole = 'Non-Additive Stock Balance';
             numericBehavior = 'Cumulative / Snapshot Balance';
           } else if (negativeCount > 0) {
@@ -613,13 +710,16 @@ export function profileDataset(dataset: ParsedDataset): DatasetProfile {
   }
 
   let duplicateKeyCount = 0;
-  if (grainCols.length > 0 && rowCount > 0) {
+  if (grainCols.length === 1 && rowCount > 0) {
+    duplicateKeyCount = Math.max(0, grainCols[0].validCount - grainCols[0].distinctCount);
+  } else if (grainCols.length > 1 && rowCount > 0) {
     const seen = new Set<string>();
+    const MAX_KEY_TRACK = 250_000;
     for (let r = 0; r < rowCount; r++) {
       const composite = grainCols.map((gc) => dataset.rows[r][gc.index] ?? '').join('\u001F');
       if (seen.has(composite)) {
         duplicateKeyCount++;
-      } else {
+      } else if (seen.size < MAX_KEY_TRACK) {
         seen.add(composite);
       }
     }

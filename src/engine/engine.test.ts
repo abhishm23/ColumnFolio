@@ -427,3 +427,43 @@ test('Streaming multi-batch WASM benchmark merges Chan-Golub-LeVeque Welford sta
     assert.ok(col.max > col.min);
   }
 });
+
+test('Offline HTML and SQL Pack exports include ColumnFolio contact & MIT source metadata without breaking offline CSP', () => {
+  const sample = BUNDLED_DATASETS[1];
+  const ds = parseDatasetText(sample.csvText, sample.name, sample.id);
+  const prof = profileDataset(ds);
+  const analysis = buildDeterministicAnalysis(ds, prof);
+
+  const html = generateStandaloneDashboardHtml(ds, prof, analysis, DEFAULT_COCKPIT_CONFIG);
+  assert.ok(html.includes('mailto:rulefolio@proton.me'));
+  assert.ok(html.includes('github.com/abhishm23/ColumnFolio'));
+  assert.equal(html.includes('https://'), false);
+  assert.equal(html.includes('http://'), false);
+
+  const sqlPack = generateAuditEvidenceSqlPack(ds, prof, analysis);
+  assert.ok(sqlPack.includes('rulefolio@proton.me'));
+  assert.ok(sqlPack.includes('https://github.com/abhishm23/ColumnFolio'));
+});
+
+test('WASM columnar kernel matches reference Welford math across signed decimals, NaNs, and negative values', () => {
+  const engine = getColumnarWasmEngine();
+  assert.equal(engine.isAvailable, true);
+
+  const data = new Float64Array([-1250.75, 0, Number.NaN, 4800.25, -310.5, 9120.0, Number.NaN, 42.0]);
+  const stats = engine.profileFloat64Column(data);
+
+  const finite = [ -1250.75, 0, 4800.25, -310.5, 9120.0, 42.0 ];
+  const expectedSum = finite.reduce((a, b) => a + b, 0);
+  const expectedMean = expectedSum / finite.length;
+  const expectedVar =
+    finite.reduce((acc, v) => acc + (v - expectedMean) ** 2, 0) / (finite.length - 1);
+
+  assert.equal(stats.count, 6);
+  assert.equal(stats.negativeCount, 2);
+  assert.equal(stats.min, -1250.75);
+  assert.equal(stats.max, 9120.0);
+  assert.ok(Math.abs(stats.sum - expectedSum) < 1e-9);
+  assert.ok(Math.abs(stats.mean - expectedMean) < 1e-9);
+  assert.ok(Math.abs(stats.variance - expectedVar) < 1e-6);
+  assert.ok(Math.abs(stats.stdDev - Math.sqrt(expectedVar)) < 1e-6);
+});

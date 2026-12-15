@@ -6,6 +6,10 @@
  * Background Web Worker offloading CSV/TSV/JSON/XLSX parsing, columnar Welford
  * profiling, and deterministic bridge/Pareto/3D analysis so large datasets
  * (>5,000 rows) keep the main UI 60fps smooth.
+ *
+ * Maintains a worker-local cache of the latest ParsedDataset & DatasetProfile
+ * (including numericColumnsCache) so slicer/display changes execute in-worker
+ * without re-cloning millions of rows or re-running schema profiling.
  */
 
 import { buildDeterministicAnalysis } from "../engine/analysisBuilder";
@@ -32,6 +36,8 @@ export type DatasetWorkerRequest =
         text?: string;
         filename: string;
         datasetId?: string;
+        sheetName?: string;
+        cacheKey?: string;
         slicerFilters?: Record<string, string>;
         numberSystem?: NumberFormatSystem;
         currencyOverride?: "AUTO" | CurrencyDetected;
@@ -42,6 +48,18 @@ export type DatasetWorkerRequest =
       type: "profile_and_analyze";
       payload: {
         dataset: ParsedDataset;
+        profile?: DatasetProfile;
+        cacheKey?: string;
+        slicerFilters?: Record<string, string>;
+        numberSystem?: NumberFormatSystem;
+        currencyOverride?: "AUTO" | CurrencyDetected;
+      };
+    }
+  | {
+      id: number;
+      type: "analyze_cached";
+      payload: {
+        cacheKey: string;
         slicerFilters?: Record<string, string>;
         numberSystem?: NumberFormatSystem;
         currencyOverride?: "AUTO" | CurrencyDetected;
@@ -54,6 +72,7 @@ export interface DatasetWorkerIngestResult {
   analysis: DeterministicAnalysis;
   warnings: string[];
   sheetName?: string;
+  sheetNames?: string[];
 }
 
 export interface DatasetWorkerProfileResult {
@@ -67,6 +86,10 @@ export interface DatasetWorkerResponse {
   result?: unknown;
   error?: string;
 }
+
+let cachedKey: string | null = null;
+let cachedDataset: ParsedDataset | null = null;
+let cachedProfile: DatasetProfile | null = null;
 
 self.onmessage = (event: MessageEvent<DatasetWorkerRequest>) => {
   const msg = event.data;
@@ -86,6 +109,7 @@ self.onmessage = (event: MessageEvent<DatasetWorkerRequest>) => {
           text: msg.payload.text,
           filename: msg.payload.filename,
           datasetId: msg.payload.datasetId,
+          sheetName: msg.payload.sheetName,
         });
         const profile = profileDataset(parsed.dataset);
         const analysis = buildDeterministicAnalysis(parsed.dataset, profile, {
@@ -93,12 +117,26 @@ self.onmessage = (event: MessageEvent<DatasetWorkerRequest>) => {
           numberSystem: msg.payload.numberSystem,
           currencyOverride: msg.payload.currencyOverride,
         });
+
+        if (msg.payload.cacheKey) {
+          cachedKey = msg.payload.cacheKey;
+          cachedDataset = parsed.dataset;
+          cachedProfile = profile;
+        }
+
+        // Avoid structured-cloning giant Float64Array buffers back to Main Thread when Worker retains them
+        const clientDataset: ParsedDataset =
+          parsed.dataset.rows.length >= 5000
+            ? { ...parsed.dataset, numericColumnsCache: new Map() }
+            : parsed.dataset;
+
         const result: DatasetWorkerIngestResult = {
-          dataset: parsed.dataset,
+          dataset: clientDataset,
           profile,
           analysis,
           warnings: parsed.warnings,
           sheetName: parsed.sheetName,
+          sheetNames: parsed.sheetNames,
         };
         self.postMessage({
           id: msg.id,
@@ -115,13 +153,45 @@ self.onmessage = (event: MessageEvent<DatasetWorkerRequest>) => {
               ? msg.payload.dataset.numericColumnsCache
               : new Map(),
         };
-        const profile = profileDataset(ds);
+        const profile = msg.payload.profile ?? profileDataset(ds);
         const analysis = buildDeterministicAnalysis(ds, profile, {
           slicerFilters: msg.payload.slicerFilters,
           numberSystem: msg.payload.numberSystem,
           currencyOverride: msg.payload.currencyOverride,
         });
+
+        if (msg.payload.cacheKey) {
+          cachedKey = msg.payload.cacheKey;
+          cachedDataset = ds;
+          cachedProfile = profile;
+        }
+
         const result: DatasetWorkerProfileResult = { profile, analysis };
+        self.postMessage({
+          id: msg.id,
+          ok: true,
+          result,
+        } satisfies DatasetWorkerResponse);
+        return;
+      }
+      case "analyze_cached": {
+        if (!cachedDataset || !cachedProfile || cachedKey !== msg.payload.cacheKey) {
+          self.postMessage({
+            id: msg.id,
+            ok: false,
+            error: "CACHE_MISS",
+          } satisfies DatasetWorkerResponse);
+          return;
+        }
+        const analysis = buildDeterministicAnalysis(cachedDataset, cachedProfile, {
+          slicerFilters: msg.payload.slicerFilters,
+          numberSystem: msg.payload.numberSystem,
+          currencyOverride: msg.payload.currencyOverride,
+        });
+        const result: DatasetWorkerProfileResult = {
+          profile: cachedProfile,
+          analysis,
+        };
         self.postMessage({
           id: msg.id,
           ok: true,

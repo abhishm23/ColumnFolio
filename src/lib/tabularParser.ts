@@ -6,8 +6,7 @@
  * bytes or text into a ColumnFolio `ParsedDataset`.
  */
 
-import { strFromU8 } from "fflate";
-import { parseDatasetText } from "../engine/csvParser";
+import { deduplicateHeaders, parseDatasetBytes, parseDatasetText } from "../engine/csvParser";
 import type { ParsedDataset } from "../engine/types";
 import { COLUMNFOLIO_EXPORT_FOOTER } from "./spreadsheetSecurity";
 import { readXlsxWorkbook } from "./xlsxCodec";
@@ -17,12 +16,14 @@ export interface TabularParseInput {
   text?: string;
   filename?: string;
   datasetId?: string;
+  sheetName?: string;
 }
 
 export interface TabularParseResult {
   dataset: ParsedDataset;
   warnings: string[];
   sheetName?: string;
+  sheetNames?: string[];
 }
 
 function isColumnFolioFooterRow(row: string[]): boolean {
@@ -39,13 +40,20 @@ function isColumnFolioFooterRow(row: string[]): boolean {
  */
 function findSheetHeaderRowIndex(matrix: string[][]): number {
   const maxScan = Math.min(matrix.length, 20);
+  let maxNonEmptyInScan = 0;
+  for (let r = 0; r < maxScan; r += 1) {
+    const cnt = (matrix[r] ?? []).filter((c) => (c ?? "").trim() !== "").length;
+    if (cnt > maxNonEmptyInScan) maxNonEmptyInScan = cnt;
+  }
+  const minRequired = maxNonEmptyInScan >= 2 ? 2 : 1;
+
   let bestIdx = 0;
   let bestScore = -1;
 
   for (let r = 0; r < maxScan; r += 1) {
     const row = matrix[r] ?? [];
     const nonEmpty = row.map((c) => (c ?? "").trim()).filter(Boolean);
-    if (nonEmpty.length < 2) continue;
+    if (nonEmpty.length < minRequired) continue;
 
     let textCount = 0;
     for (const cell of nonEmpty) {
@@ -57,7 +65,7 @@ function findSheetHeaderRowIndex(matrix: string[][]): number {
     let nextDensityBonus = 0;
     for (let nr = r + 1; nr < Math.min(matrix.length, r + 4); nr += 1) {
       const nextNonEmpty = (matrix[nr] ?? []).filter((c) => (c ?? "").trim() !== "").length;
-      if (nextNonEmpty >= Math.max(2, Math.floor(nonEmpty.length * 0.6))) {
+      if (nextNonEmpty >= Math.max(minRequired, Math.floor(nonEmpty.length * 0.6))) {
         nextDensityBonus = 3;
         break;
       }
@@ -101,14 +109,8 @@ function matrixToDataset(
     maxCol -= 1;
   }
 
-  const seen = new Map<string, number>();
-  const headers = Array.from({ length: maxCol }, (_, idx) => {
-    const base = (rawHeaderRow[idx] ?? "").trim() || `column_${idx + 1}`;
-    const key = base.toLowerCase();
-    const count = seen.get(key) ?? 0;
-    seen.set(key, count + 1);
-    return count === 0 ? base : `${base}_${count + 1}`;
-  });
+  const rawHeaders = Array.from({ length: maxCol }, (_, idx) => (rawHeaderRow[idx] ?? "").trim());
+  const headers = deduplicateHeaders(rawHeaders);
 
   const rows: string[][] = [];
   for (let r = headerIdx + 1; r < matrix.length; r += 1) {
@@ -135,6 +137,45 @@ function matrixToDataset(
     parseTimeMs: Math.round(parseTimeMs * 100) / 100,
     byteSize,
   };
+}
+
+function assertNotBinaryBytes(bytes: Uint8Array, filename: string): void {
+  if (bytes.length === 0) return;
+  const b0 = bytes[0];
+  const b1 = bytes[1] ?? 0;
+  const b2 = bytes[2] ?? 0;
+  const b3 = bytes[3] ?? 0;
+  if (
+    (b0 === 0x25 && b1 === 0x50 && b2 === 0x44 && b3 === 0x46) || // %PDF
+    (b0 === 0x89 && b1 === 0x50 && b2 === 0x4e && b3 === 0x47) || // PNG
+    (b0 === 0xff && b1 === 0xd8 && b2 === 0xff) || // JPEG
+    (b0 === 0x47 && b1 === 0x49 && b2 === 0x46 && b3 === 0x38) || // GIF8
+    (b0 === 0x1f && b1 === 0x8b) || // GZIP
+    (b0 === 0x7f && b1 === 0x45 && b2 === 0x4c && b3 === 0x46) || // ELF
+    (b0 === 0x4d && b1 === 0x5a) // MZ/PE
+  ) {
+    throw new Error(
+      `Unsupported binary file detected ('${filename}'). Upload a valid UTF-8 CSV, TSV, JSON, or .xlsx workbook.`,
+    );
+  }
+  const sampleLen = Math.min(bytes.length, 8192);
+  let ctrlCount = 0;
+  for (let i = 0; i < sampleLen; i++) {
+    const b = bytes[i];
+    if (b === 0x00) {
+      throw new Error(
+        `Binary NUL byte payload detected in '${filename}'. Upload a plain-text CSV, TSV, JSON, or .xlsx workbook.`,
+      );
+    }
+    if (b < 32 && b !== 9 && b !== 10 && b !== 13) {
+      ctrlCount += 1;
+    }
+  }
+  if (ctrlCount / sampleLen > 0.02) {
+    throw new Error(
+      `Binary or control-byte payload detected in '${filename}'. Upload a valid UTF-8 CSV, TSV, JSON, or .xlsx workbook.`,
+    );
+  }
 }
 
 /**
@@ -171,10 +212,22 @@ export function parseTabularToDataset(input: TabularParseInput): TabularParseRes
       throw new Error("Binary bytes are required to read an Excel workbook.");
     }
     const wb = readXlsxWorkbook(input.bytes);
+    const nonEmptySheets = wb.sheets.filter((s) =>
+      s.rows.some((r) => r.some((c) => (c ?? "").trim() !== "")),
+    );
+    const sheetNames = (nonEmptySheets.length > 0 ? nonEmptySheets : wb.sheets).map(
+      (s) => s.name,
+    );
+    const requestedSheet = input.sheetName
+      ? wb.sheets.find((s) => s.name === input.sheetName)
+      : undefined;
     const chosen =
+      requestedSheet ||
       wb.sheets.find((s) =>
         s.rows.some((r) => r.filter((c) => (c ?? "").trim() !== "").length >= 2),
-      ) || wb.sheets[0];
+      ) ||
+      nonEmptySheets[0] ||
+      wb.sheets[0];
 
     const dataset = matrixToDataset(
       chosen.rows,
@@ -183,21 +236,26 @@ export function parseTabularToDataset(input: TabularParseInput): TabularParseRes
       performance.now() - t0,
       input.bytes.byteLength,
     );
+    dataset.sheetNames = sheetNames;
+    dataset.activeSheetName = chosen.name;
     return {
       dataset,
       warnings: wb.warnings,
       sheetName: chosen.name,
+      sheetNames,
     };
   }
 
-  const text =
-    input.text !== undefined
-      ? input.text
-      : input.bytes
-        ? strFromU8(input.bytes)
-        : "";
+  let parsed: ParsedDataset;
+  if (input.text !== undefined) {
+    parsed = parseDatasetText(input.text, displayName, id);
+  } else if (input.bytes) {
+    assertNotBinaryBytes(input.bytes, rawFilename);
+    parsed = parseDatasetBytes(input.bytes, displayName, id);
+  } else {
+    parsed = parseDatasetText("", displayName, id);
+  }
 
-  const parsed = parseDatasetText(text, displayName, id);
   if (parsed.headers.length === 0 || parsed.rows.length === 0) {
     throw new Error(
       `Could not parse any columns or data rows from '${rawFilename}'. Ensure the file contains a header row and at least one record.`,

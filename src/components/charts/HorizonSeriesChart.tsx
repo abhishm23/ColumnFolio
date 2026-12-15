@@ -22,6 +22,96 @@ interface HorizonSeriesChartProps {
   onSelectPoint?: (xLabel: string) => void;
 }
 
+const SHORT_MONTHS = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+];
+
+function formatHorizonXLabels(series: SeriesPoint[], maxChars: number): string[] {
+  const isoYears = new Set<string>();
+  const dateCounts = new Map<string, number>();
+
+  for (const pt of series) {
+    const t = pt.xLabel.trim();
+    const isoMatch = /^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}:\d{2}))?/.exec(t);
+    if (isoMatch) {
+      isoYears.add(isoMatch[1]);
+      const dayKey = `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+      dateCounts.set(dayKey, (dateCounts.get(dayKey) ?? 0) + 1);
+      continue;
+    }
+    const ymMatch = /^(\d{4})-(\d{2})$/.exec(t);
+    if (ymMatch) {
+      isoYears.add(ymMatch[1]);
+      continue;
+    }
+    const slashMatch = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(t);
+    if (slashMatch) {
+      isoYears.add(slashMatch[3]);
+    }
+  }
+
+  const multiYear = isoYears.size > 1;
+
+  const formatted = series.map((pt) => {
+    const t = pt.xLabel.trim();
+    const isoMatch = /^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}:\d{2}))?/.exec(t);
+    if (isoMatch) {
+      const [, yyyy, mm, dd, hhmm] = isoMatch;
+      const monthName = SHORT_MONTHS[Number(mm) - 1];
+      const dayKey = `${yyyy}-${mm}-${dd}`;
+      if (hhmm && (dateCounts.get(dayKey) ?? 0) > 1) {
+        return `${mm}-${dd} ${hhmm}`;
+      }
+      if (!multiYear && monthName) {
+        return `${monthName} ${dd}`;
+      }
+      return `${yyyy.slice(2)}-${mm}-${dd}`;
+    }
+
+    const ymMatch = /^(\d{4})-(\d{2})$/.exec(t);
+    if (ymMatch) {
+      const monthName = SHORT_MONTHS[Number(ymMatch[2]) - 1];
+      return monthName
+        ? `${monthName} ${ymMatch[1].slice(2)}`
+        : `${ymMatch[1].slice(2)}-${ymMatch[2]}`;
+    }
+
+    const slashMatch = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(t);
+    if (slashMatch) {
+      return multiYear
+        ? `${slashMatch[1]}/${slashMatch[2]}/${slashMatch[3].slice(2)}`
+        : `${slashMatch[1]}/${slashMatch[2]}`;
+    }
+
+    return truncateChartLabel(t, maxChars);
+  });
+
+  const rawDistinct = new Set(series.map((s) => s.xLabel.trim())).size;
+  const fmtDistinct = new Set(formatted).size;
+  if (fmtDistinct < rawDistinct && maxChars >= 6) {
+    return series.map((pt, idx) => {
+      const raw = pt.xLabel.trim();
+      if (raw.length <= maxChars || formatted[idx] === raw) return formatted[idx];
+      const head = Math.ceil((maxChars - 1) / 2);
+      const tail = Math.floor((maxChars - 1) / 2);
+      return `${raw.slice(0, head)}…${raw.slice(raw.length - tail)}`;
+    });
+  }
+
+  return formatted;
+}
+
 export function HorizonSeriesChart({
   series,
   primaryLabel,
@@ -61,7 +151,7 @@ export function HorizonSeriesChart({
     maxVal = Math.max(maxVal, pt.primary, pt.secondary ?? 0, pt.threshold ?? 0);
     minVal = Math.min(minVal, pt.primary, pt.secondary ?? 0, pt.threshold ?? 0);
   }
-  const topDomain = maxVal > 0 ? maxVal * 1.12 : 1;
+  const topDomain = maxVal > 0 ? maxVal * 1.12 : minVal < 0 ? 0 : 1;
   const botDomain = minVal < 0 ? minVal * 1.12 : 0;
   const span = Math.max(1e-6, topDomain - botDomain);
 
@@ -71,7 +161,7 @@ export function HorizonSeriesChart({
   const barW = Math.min(36, Math.max(7, stepW * 0.5));
 
   const fmt = (v: number) =>
-    formatMetricValue(v, { currency, system: numberSystem, compact: true });
+    formatMetricValue(Math.abs(v) < 1e-6 ? 0 : v, { currency, system: numberSystem, compact: true });
 
   const hasSecondary = series.some((s) => s.secondary !== undefined);
   const thresholdPoints = series.filter((s) => s.threshold !== undefined);
@@ -101,16 +191,32 @@ export function HorizonSeriesChart({
         .join(' ')
     : '';
 
-  const ticks = [0, 0.33, 0.66, 1].map((t) => botDomain + t * span);
+  const rawTicks =
+    botDomain < 0 && topDomain > 0
+      ? [botDomain, botDomain * 0.5, 0, topDomain * 0.5, topDomain]
+      : [0, 0.33, 0.66, 1].map((t) => botDomain + t * span);
+  const ticks = rawTicks.map((tv) => (Math.abs(tv) < 1e-6 ? 0 : tv));
   const activeIdx = hoverIdx !== null ? hoverIdx : pinnedIdx !== null && pinnedIdx < series.length ? pinnedIdx : null;
   const active = activeIdx !== null ? series[activeIdx] : null;
-  const labelStride = Math.max(1, Math.ceil(series.length / 7));
-  const maxLabelChars = series.length > 7 ? 8 : 11;
+  const maxLabelChars = series.length > 7 ? 10 : 12;
+  const xAxisLabels = formatHorizonXLabels(series, maxLabelChars);
+  let maxFormattedLen = 0;
+  for (let i = 0; i < xAxisLabels.length; i++) {
+    if (xAxisLabels[i].length > maxFormattedLen) maxFormattedLen = xAxisLabels[i].length;
+  }
+  const maxVisibleLabels = maxFormattedLen <= 7 ? 10 : 7;
+  const labelStride =
+    series.length <= maxVisibleLabels ? 1 : Math.ceil(series.length / maxVisibleLabels);
+  const resolvedThresholdText =
+    thresholdY !== null && thresholdPoint?.threshold !== undefined
+      ? thresholdLabel ||
+        (thresholdVaries ? 'Dynamic Threshold' : `Threshold ${fmt(thresholdPoint.threshold)}`)
+      : null;
 
   return (
     <div className="relative min-w-0">
       <div
-        className="flex flex-wrap items-center justify-end gap-x-4 gap-y-1 text-[11px] mb-1.5"
+        className="flex flex-wrap items-center justify-end gap-x-4 gap-y-1.5 text-[11px] mb-2"
         style={{ color: theme.inkSecondary, fontFamily: CHART_MONO_FONT }}
       >
         <span className="inline-flex items-center gap-1.5">
@@ -130,6 +236,22 @@ export function HorizonSeriesChart({
               />
             </span>
             <span>{secondaryLabel}</span>
+          </span>
+        )}
+        {resolvedThresholdText && (
+          <span
+            className="inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 border text-[10.5px]"
+            style={{
+              borderColor: theme.warning,
+              color: theme.warning,
+              backgroundColor: theme.inset,
+            }}
+          >
+            <span
+              className="inline-block w-3 border-t-[1.5px] border-dashed"
+              style={{ borderColor: theme.warning }}
+            />
+            <span>{resolvedThresholdText}</span>
           </span>
         )}
       </div>
@@ -187,7 +309,7 @@ export function HorizonSeriesChart({
                 fill="none"
                 stroke={theme.warning}
                 strokeWidth={1.25}
-                strokeOpacity={0.72}
+                strokeOpacity={0.78}
                 strokeDasharray="4 3"
                 points={thresholdPolyline}
               />
@@ -199,20 +321,10 @@ export function HorizonSeriesChart({
                 y2={thresholdY}
                 stroke={theme.warning}
                 strokeWidth={1.25}
-                strokeOpacity={0.72}
+                strokeOpacity={0.78}
                 strokeDasharray="4 3"
               />
             )}
-            <text
-              x={W - padR}
-              y={Math.max(12, thresholdY - 5)}
-              textAnchor="end"
-              fontSize={9.5}
-              fill={theme.warning}
-              style={{ fontFamily: CHART_MONO_FONT, fontVariantNumeric: 'tabular-nums' }}
-            >
-              {thresholdLabel || `Threshold ${fmt(thresholdPoint.threshold)}`}
-            </text>
           </g>
         )}
 
@@ -223,8 +335,8 @@ export function HorizonSeriesChart({
           const h = Math.max(2, Math.abs(zeroY - yVal));
           const isActive = activeIdx === i;
           const barColor = pt.primary < 0 ? negativeColor : primaryColor;
-          const shortX = truncateChartLabel(pt.xLabel, maxLabelChars);
-          const showLabel = series.length <= 7 || i % labelStride === 0;
+          const shortX = xAxisLabels[i] ?? truncateChartLabel(pt.xLabel, maxLabelChars);
+          const showLabel = series.length <= maxVisibleLabels || i % labelStride === 0;
 
           return (
             <g
@@ -372,6 +484,14 @@ export function HorizonSeriesChart({
                   <span style={{ color: theme.inkMuted }}> · </span>
                   <span style={{ color: lineColor }}>
                     {secondaryLabel}: <strong>{fmt(active.secondary)}</strong>
+                  </span>
+                </>
+              )}
+              {active.threshold !== undefined && (
+                <>
+                  <span style={{ color: theme.inkMuted }}> · </span>
+                  <span style={{ color: theme.warning }}>
+                    Threshold: <strong>{fmt(active.threshold)}</strong>
                   </span>
                 </>
               )}

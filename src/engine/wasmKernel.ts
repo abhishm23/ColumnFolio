@@ -143,11 +143,13 @@ export function buildColumnarWasmBytes(): Uint8Array {
     0x00, // f64.load align=8 offset=0
     ...localTee(14),
 
-    // Check val == val (exclude NaN)
+    // Check (val - val) == 0.0 (excludes NaN, +Infinity, and -Infinity)
     ...localGet(14),
+    0xa1, // f64.sub
+    ...f64Const(0.0),
     0x61, // f64.eq
     0x04,
-    0x40, // if (not NaN)
+    0x40, // if (finite)
     // count += 1
     ...localGet(4),
     ...i32Const(1),
@@ -385,45 +387,107 @@ class ColumnarWasmEngine {
     }
 
     if (this.isAvailable && this.memory && this.kernelFn) {
+      const BATCH_ROWS = 262_144;
       const outBytes = 64; // 8 x f64 at offset 0
       const dataOffset = 64;
-      const requiredBytes = dataOffset + len * 8;
-      const currentBytes = this.memory.buffer.byteLength;
-      if (requiredBytes > currentBytes) {
-        const extraPages = Math.ceil((requiredBytes - currentBytes) / 65536);
-        this.memory.grow(extraPages);
+      try {
+        const chunkCap = Math.min(len, BATCH_ROWS);
+        const requiredBytes = dataOffset + chunkCap * 8;
+        const currentBytes = this.memory.buffer.byteLength;
+        if (requiredBytes > currentBytes) {
+          const extraPages = Math.ceil((requiredBytes - currentBytes) / 65536);
+          this.memory.grow(extraPages);
+        }
+
+        let totalCount = 0;
+        let totalSum = 0;
+        let totalMean = 0;
+        let totalM2 = 0;
+        let totalMin = Number.POSITIVE_INFINITY;
+        let totalMax = Number.NEGATIVE_INFINITY;
+        let totalNonDec = 0;
+        let totalNeg = 0;
+        let prevLastFinite: number | null = null;
+
+        for (let offset = 0; offset < len; offset += BATCH_ROWS) {
+          const batchLen = Math.min(BATCH_ROWS, len - offset);
+          const memF64 = new Float64Array(this.memory.buffer);
+          memF64.set(values.subarray(offset, offset + batchLen), dataOffset / 8);
+          this.kernelFn(dataOffset, batchLen, 0);
+
+          const out = new Float64Array(this.memory.buffer, 0, outBytes / 8);
+          const bCount = out[0];
+          if (bCount > 0) {
+            let firstFinite: number | null = null;
+            for (let i = offset; i < offset + batchLen; i++) {
+              const v = values[i];
+              if (Number.isFinite(v)) {
+                firstFinite = v;
+                break;
+              }
+            }
+            let lastFinite: number | null = null;
+            for (let i = offset + batchLen - 1; i >= offset; i--) {
+              const v = values[i];
+              if (Number.isFinite(v)) {
+                lastFinite = v;
+                break;
+              }
+            }
+            if (prevLastFinite !== null && firstFinite !== null && firstFinite >= prevLastFinite) {
+              totalNonDec += 1;
+            }
+            if (lastFinite !== null) {
+              prevLastFinite = lastFinite;
+            }
+
+            const bSum = out[1];
+            const bMean = out[2];
+            const bM2 = out[3];
+            const bMin = out[4];
+            const bMax = out[5];
+            totalNonDec += out[6];
+            totalNeg += out[7];
+
+            if (totalCount === 0) {
+              totalCount = bCount;
+              totalSum = bSum;
+              totalMean = bMean;
+              totalM2 = bM2;
+              totalMin = bMin;
+              totalMax = bMax;
+            } else {
+              const combined = totalCount + bCount;
+              const delta = bMean - totalMean;
+              totalMean = totalMean + (delta * bCount) / combined;
+              totalM2 = totalM2 + bM2 + (delta * delta * totalCount * bCount) / combined;
+              totalSum += bSum;
+              totalCount = combined;
+              if (bMin < totalMin) totalMin = bMin;
+              if (bMax > totalMax) totalMax = bMax;
+            }
+          }
+        }
+
+        const variance = totalCount > 1 ? totalM2 / (totalCount - 1) : 0;
+        return {
+          count: totalCount,
+          sum: totalSum,
+          mean: totalMean,
+          variance,
+          stdDev: Math.sqrt(Math.max(0, variance)),
+          min: totalCount > 0 ? totalMin : 0,
+          max: totalCount > 0 ? totalMax : 0,
+          nonDecreasingSteps: totalNonDec,
+          negativeCount: totalNeg,
+          wasmAccelerated: true,
+        };
+      } catch {
+        // Fall back to deterministic JS Welford if WASM memory.grow fails
       }
-
-      const memF64 = new Float64Array(this.memory.buffer);
-      memF64.set(values, dataOffset / 8);
-      this.kernelFn(dataOffset, len, 0);
-
-      const out = new Float64Array(this.memory.buffer, 0, outBytes / 8);
-      const count = out[0];
-      const sum = out[1];
-      const mean = out[2];
-      const m2 = out[3];
-      const min = count > 0 ? out[4] : 0;
-      const max = count > 0 ? out[5] : 0;
-      const nonDecreasingSteps = out[6];
-      const negativeCount = out[7];
-      const variance = count > 1 ? m2 / (count - 1) : 0;
-
-      return {
-        count,
-        sum,
-        mean,
-        variance,
-        stdDev: Math.sqrt(Math.max(0, variance)),
-        min,
-        max,
-        nonDecreasingSteps,
-        negativeCount,
-        wasmAccelerated: true,
-      };
     }
 
-    // Deterministic JS Welford fallback if WebAssembly is restricted
+    // Deterministic JS Welford fallback if WebAssembly is restricted or memory.grow fails
     let count = 0;
     let sum = 0;
     let mean = 0;
@@ -437,7 +501,7 @@ class ColumnarWasmEngine {
 
     for (let i = 0; i < len; i++) {
       const v = values[i];
-      if (!Number.isNaN(v)) {
+      if (Number.isFinite(v)) {
         count++;
         sum += v;
         const delta = v - mean;
@@ -548,6 +612,30 @@ export async function runMultiThreadedMillionRowBenchmark(
       : 4;
   const workerCount = hasWebWorker ? hwThreads : 1;
 
+  if (!Number.isFinite(totalRows) || totalRows <= 0) {
+    onProgress?.(100);
+    return {
+      totalRows: 0,
+      columnCount: columnDefs.length,
+      workerThreads: hasWebWorker ? 0 : 1,
+      wasmActive: getColumnarWasmEngine().isAvailable,
+      generationAndParseMs: 0,
+      columnarProfileMs: 0,
+      totalElapsedMs: 0,
+      rowsPerSecond: 0,
+      megabytesProcessed: 0,
+      sampleColumns: columnDefs.slice(3).map((def) => ({
+        name: def.name,
+        storageCode: def.storageCode,
+        numericBehavior: def.numericBehavior,
+        mean: 0,
+        stdDev: 0,
+        min: 0,
+        max: 0,
+      })),
+    };
+  }
+
   const BATCH_ROWS = 262_144; // L3-cache-sized RecordBatch (~14.6 MB per worker) for constant-memory 20M+ row streaming
 
   if (!hasWebWorker) {
@@ -635,8 +723,8 @@ export async function runMultiThreadedMillionRowBenchmark(
         numericBehavior: columnDefs[idx + 3].numericBehavior,
         mean: st.mean,
         stdDev: st.count > 1 ? Math.sqrt(Math.max(0, st.m2 / (st.count - 1))) : 0,
-        min: st.min,
-        max: st.max,
+        min: st.count > 0 ? st.min : 0,
+        max: st.count > 0 ? st.max : 0,
       })),
     };
   }
@@ -728,6 +816,7 @@ export async function runMultiThreadedMillionRowBenchmark(
             let n = 0, sum = 0, mean = 0, m2 = 0, min = Infinity, max = -Infinity;
             for (let k = 0; k < len; k++) {
               const v = arr[k];
+              if (!Number.isFinite(v)) continue;
               n++; sum += v;
               const d = v - mean;
               mean += d / n;
@@ -812,8 +901,12 @@ export async function runMultiThreadedMillionRowBenchmark(
       }),
     );
 
-    const maxGenMs = Math.max(...results.map((r) => r.genMs));
-    const maxProfileMs = Math.max(...results.map((r) => r.profileMs));
+    let maxGenMs = 0;
+    let maxProfileMs = 0;
+    for (let i = 0; i < results.length; i++) {
+      if (results[i].genMs > maxGenMs) maxGenMs = results[i].genMs;
+      if (results[i].profileMs > maxProfileMs) maxProfileMs = results[i].profileMs;
+    }
     const bytesEst = totalRows * 84;
 
     return {
@@ -832,8 +925,8 @@ export async function runMultiThreadedMillionRowBenchmark(
         numericBehavior: columnDefs[idx + 3].numericBehavior,
         mean: st.mean,
         stdDev: st.count > 1 ? Math.sqrt(Math.max(0, st.m2 / (st.count - 1))) : 0,
-        min: st.min,
-        max: st.max,
+        min: st.count > 0 ? st.min : 0,
+        max: st.count > 0 ? st.max : 0,
       })),
     };
   } finally {

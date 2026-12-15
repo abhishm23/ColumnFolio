@@ -56,10 +56,19 @@ const CAMERA_PRESETS: Record<
   'isometric' | 'elevation' | 'top-down',
   { pos: [number, number, number]; target: [number, number, number] }
 > = {
-  isometric: { pos: [5.95, 4.35, 6.45], target: [0, 0.88, 0] },
-  elevation: { pos: [0.25, 2.35, 8.2], target: [0, 1.05, 0] },
-  'top-down': { pos: [0.01, 9.8, 1.2], target: [0, 0, 0] },
+  isometric: { pos: [8.4, 5.8, 9.0], target: [0, 1.05, 0] },
+  elevation: { pos: [0.25, 2.9, 10.6], target: [0, 1.32, 0] },
+  'top-down': { pos: [0.01, 11.8, 1.4], target: [0, 0, 0] },
 };
+
+function computeMaxAbsY(pts: Spatial3DPPoint[]): number {
+  let maxAbs = 1e-6;
+  for (let i = 0; i < pts.length; i++) {
+    const v = Math.abs(pts[i].yValue);
+    if (Number.isFinite(v) && v > maxAbs) maxAbs = v;
+  }
+  return maxAbs;
+}
 
 // Pre-allocated scratch math helpers outside render loop (zero per-frame GC)
 const _targetPos = new THREE.Vector3();
@@ -203,12 +212,12 @@ function Spatial2DFallback({
   const pts = spec.points;
   const nx = Math.max(1, spec.xCategories.length);
   const nz = Math.max(1, spec.zCategories.length);
-  const maxAbsY = Math.max(1e-6, ...pts.map((p) => Math.abs(p.yValue)));
+  const maxAbsY = computeMaxAbsY(pts);
 
   const W = 640;
-  const H = 376;
+  const H = 416;
   const cx = W / 2;
-  const cy = 228;
+  const cy = 244;
   const spanX = Math.min(40, 190 / Math.max(1, nx));
   const spanZ = Math.min(30, 140 / Math.max(1, nz));
   const halfW = Math.min(17, Math.min(spanX, spanZ) * 0.42);
@@ -250,7 +259,7 @@ function Spatial2DFallback({
         const { px, py } = project(pt.xIndex, pt.zIndex);
         const h = Math.max(
           10,
-          Math.min(132, (Math.abs(pt.yValue) / maxAbsY) * 82 * heightScale),
+          Math.min(116, (Math.abs(pt.yValue) / maxAbsY) * 76 * heightScale),
         );
         const fill = toneHex(pt.colorTone);
         const isHov = hoveredId === pt.id;
@@ -392,6 +401,7 @@ export function ThreeSpatialPlot({
           antialias: true,
           depth: true,
           stencil: true,
+          preserveDrawingBuffer: true,
           failIfMajorPerformanceCaveat: false,
         });
       }
@@ -473,8 +483,8 @@ export function ThreeSpatialPlot({
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = !isSoftwareGl;
     controls.dampingFactor = 0.065;
-    controls.minDistance = 4.0;
-    controls.maxDistance = 20;
+    controls.minDistance = 5.0;
+    controls.maxDistance = 24;
     controls.maxPolarAngle = Math.PI * 0.475;
     controls.target.set(...initPreset.target);
     controls.update();
@@ -820,6 +830,7 @@ export function ThreeSpatialPlot({
         camera.aspect = w / h;
         camera.updateProjectionMatrix();
         renderer.setSize(w, h, false);
+        renderer.render(scene, camera);
       }
     });
     resizeObserver.observe(container);
@@ -885,6 +896,7 @@ export function ThreeSpatialPlot({
       innerReticleGeo.dispose();
       reticleMat.dispose();
       renderer.renderLists?.dispose();
+      renderer.forceContextLoss?.();
       renderer.dispose();
       container.innerHTML = '';
       engineRef.current = null;
@@ -940,7 +952,7 @@ export function ThreeSpatialPlot({
 
     const nx = Math.max(1, spec.xCategories.length);
     const nz = Math.max(1, spec.zCategories.length);
-    const maxAbsY = Math.max(1e-6, ...pts.map((p) => Math.abs(p.yValue)));
+    const maxAbsY = computeMaxAbsY(pts);
 
     const spacingX = Math.min(2.15, 7.2 / Math.max(1, nx));
     const spacingZ = Math.min(1.38, 5.8 / Math.max(1, nz));
@@ -1023,10 +1035,13 @@ export function ThreeSpatialPlot({
 
     for (let idx = 0; idx < pts.length; idx++) {
       const pt = pts[idx];
-      const wx = (pt.xIndex - (nx - 1) / 2) * spacingX;
-      const wz = (pt.zIndex - (nz - 1) / 2) * spacingZ;
-      const normH = Math.max(0.16, (Math.abs(pt.yValue) / maxAbsY) * 3.45 * heightScale);
-      const baseColor = new THREE.Color(toneColors[pt.colorTone]);
+      const safeXIndex = Number.isFinite(pt.xIndex) ? pt.xIndex : 0;
+      const safeZIndex = Number.isFinite(pt.zIndex) ? pt.zIndex : 0;
+      const safeY = Number.isFinite(pt.yValue) ? Math.abs(pt.yValue) : 0;
+      const wx = (safeXIndex - (nx - 1) / 2) * spacingX;
+      const wz = (safeZIndex - (nz - 1) / 2) * spacingZ;
+      const normH = Math.max(0.16, (safeY / maxAbsY) * 2.75 * heightScale);
+      const baseColor = new THREE.Color(toneColors[pt.colorTone] ?? safeAccent);
 
       const towerGroup = new THREE.Group();
       towerGroup.position.set(wx, 0, wz);
@@ -1121,19 +1136,26 @@ export function ThreeSpatialPlot({
         beaconMat,
       });
 
-      const list = ridgePointsByZ.get(pt.zIndex) ?? [];
+      const list = ridgePointsByZ.get(safeZIndex) ?? [];
       list.push(new THREE.Vector3(wx, 0.14 + normH, wz));
-      ridgePointsByZ.set(pt.zIndex, list);
+      ridgePointsByZ.set(safeZIndex, list);
     }
 
     let zIdxCounter = 0;
     ridgePointsByZ.forEach((vecList) => {
-      if (vecList.length >= 2) {
-        const sortedVecs = vecList.sort((a, b) => a.x - b.x);
-        const curve = new THREE.CatmullRomCurve3(sortedVecs);
+      const sortedVecs = vecList.sort((a, b) => a.x - b.x);
+      const uniqueVecs: THREE.Vector3[] = [];
+      for (const v of sortedVecs) {
+        const prev = uniqueVecs[uniqueVecs.length - 1];
+        if (!prev || prev.distanceToSquared(v) > 1e-6) {
+          uniqueVecs.push(v);
+        }
+      }
+      if (uniqueVecs.length >= 2) {
+        const curve = new THREE.CatmullRomCurve3(uniqueVecs);
         const tubeGeo = new THREE.TubeGeometry(
           curve,
-          Math.max(16, sortedVecs.length * 8),
+          Math.max(16, uniqueVecs.length * 8),
           0.02,
           8,
           false,
@@ -1190,6 +1212,8 @@ export function ThreeSpatialPlot({
     capMat.dispose();
     torusGeo.dispose();
     crystalGeo.dispose();
+
+    eng.renderer.render(eng.scene, eng.camera);
   }, [
     spec,
     theme.isDark,
@@ -1215,7 +1239,7 @@ export function ThreeSpatialPlot({
   const tooltipLeft = hoveredPoint
     ? Math.max(12, Math.min(hoveredPoint.x + 14, Math.max(12, containerWidth - 224)))
     : 12;
-  const tooltipTop = hoveredPoint ? Math.max(12, Math.min(hoveredPoint.y - 52, 260)) : 12;
+  const tooltipTop = hoveredPoint ? Math.max(48, Math.min(hoveredPoint.y - 52, 290)) : 48;
 
   const activePresetBg = theme.isDark ? palette.accent : theme.ink;
   const activePresetFg = theme.isDark ? theme.canvas : '#FAF7F2';
@@ -1223,7 +1247,7 @@ export function ThreeSpatialPlot({
   return (
     <div
       ref={rootRef}
-      className="relative w-full h-[376px] rounded-lg overflow-hidden border select-none"
+      className="relative w-full h-[412px] sm:h-[428px] rounded-lg overflow-hidden border select-none"
       style={{
         backgroundColor: theme.canvas,
         borderColor: theme.hairline,

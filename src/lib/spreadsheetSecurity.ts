@@ -11,7 +11,7 @@
 export const COLUMNFOLIO_EXPORT_FOOTER =
   "Generated Locally in ColumnFolio (Diagnostic Draft — Not a Statutory Audit). Verify figures independently before business or portal use.";
 
-const NUMERIC_LITERAL_RE = /^[+-]?\d+(?:\.\d+)?%?$/;
+const NUMERIC_LITERAL_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?%?$/;
 const FORMULA_TRIGGER_RE = /^[=+\-@\t\r]/;
 
 /**
@@ -78,7 +78,10 @@ export function buildSafeCsv(
  * Strictly escapes XML special characters (&, <, >, ", ').
  */
 export function escapeXml(raw: unknown): string {
-  const s = raw === null || raw === undefined ? "" : String(raw);
+  const s = (raw === null || raw === undefined ? "" : String(raw)).replace(
+    /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g,
+    "",
+  );
   return s
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")

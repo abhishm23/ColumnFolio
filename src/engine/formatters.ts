@@ -267,24 +267,25 @@ export function formatMetricValue(
   if (!Number.isFinite(value)) return '0';
   const {
     currency = 'NONE',
-    system = 'international-kmb',
+    system,
     isRatio = false,
     compact = true,
     signed = false,
   } = options;
+  const effectiveSystem: NumberFormatSystem =
+    system ?? (currency === 'INR' ? 'indian-lakh-crore' : 'international-kmb');
 
   const prefixSign = signed && value > 0 ? '+' : value < 0 ? '-' : '';
   const abs = Math.abs(value);
 
   if (isRatio) {
-    // Values <= 2.5 treated as proportions (0.184 -> 18.4%), otherwise already percentage/index
-    const pctVal = abs <= 2.5 ? abs * 100 : abs;
+    const pctVal = abs * 100;
     return `${prefixSign}${pctVal.toFixed(1)}%`;
   }
 
   const sym = currencySymbol(currency);
 
-  if (system === 'exact-accounting') {
+  if (effectiveSystem === 'exact-accounting') {
     const formatted =
       currency === 'INR'
         ? formatIndianGrouping(abs, abs % 1 === 0 ? 0 : 2)
@@ -295,7 +296,7 @@ export function formatMetricValue(
     return `${prefixSign}${sym}${formatted}`;
   }
 
-  if (system === 'indian-lakh-crore' || (currency === 'INR' && system !== 'international-kmb')) {
+  if (effectiveSystem === 'indian-lakh-crore') {
     if (compact && abs >= 1e7) {
       return `${prefixSign}${sym}${(abs / 1e7).toFixed(2)} Cr`;
     }

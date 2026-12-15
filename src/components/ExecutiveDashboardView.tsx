@@ -34,6 +34,15 @@ const ARCHETYPE_LABELS: Record<LayoutArchetype, string> = {
   'spatial-topology-first': '3D Spatial Topology Lead',
 };
 
+function cleanUiCopy(text: string): string {
+  return text
+    .replace(/\bLAST_SNAPSHOT\b/g, 'latest snapshot')
+    .replace(/\bWEIGHTED_MEAN\b/g, 'weighted average')
+    .replace(/\bCOUNT_DISTINCT\b/g, 'distinct count')
+    .replace(/\s*\((?:RCA[-\s]*P\d+[^)]*)\)/gi, '')
+    .replace(/\bRCA[-\s]*P\d+\b/gi, 'Rule Profile');
+}
+
 export function ExecutiveDashboardView({
   profile,
   analysis,
@@ -57,6 +66,18 @@ export function ExecutiveDashboardView({
 
   const effectiveCurrency: CurrencyDetected =
     cockpit.currencyOverride !== 'AUTO' ? cockpit.currencyOverride : profile.detectedCurrency;
+  const bridgeCurrency: CurrencyDetected =
+    cockpit.currencyOverride !== 'AUTO'
+      ? effectiveCurrency
+      : (analysis.bridgeCurrency ?? effectiveCurrency);
+  const horizonCurrency: CurrencyDetected =
+    cockpit.currencyOverride !== 'AUTO'
+      ? effectiveCurrency
+      : (analysis.horizonCurrency ?? effectiveCurrency);
+  const paretoCurrency: CurrencyDetected =
+    cockpit.currencyOverride !== 'AUTO'
+      ? effectiveCurrency
+      : (analysis.paretoCurrency ?? effectiveCurrency);
 
   const activeArchetype: LayoutArchetype =
     cockpit.layoutOverride === 'auto-fingerprint'
@@ -87,8 +108,18 @@ export function ExecutiveDashboardView({
   };
 
   const displayTitle = cockpit.customTitle.trim() || profile.datasetName;
-  const displaySubtitle =
-    cockpit.customSubtitle.trim() || analysis.primaryProblem.executiveQuestion;
+  const displaySubtitle = cleanUiCopy(
+    cockpit.customSubtitle.trim() || analysis.primaryProblem.executiveQuestion,
+  );
+  const stackSlicersBelow = analysis.availableSlicers.length >= 3;
+  const anyOverviewVisible =
+    cockpit.showKpiStrip ||
+    cockpit.showVarianceBridge ||
+    cockpit.showHorizonChart ||
+    cockpit.showParetoChart ||
+    cockpit.show3DSpatial ||
+    cockpit.showRootCauseTable ||
+    cockpit.showSqlRepro;
 
   const cardCls = isDark
     ? 'border-[#c8a464]/20 bg-[#1a1816]/94 text-[#f4efe6]'
@@ -112,11 +143,11 @@ export function ExecutiveDashboardView({
     >
       <div className="mb-3 min-w-0">
         <h2 className="font-serif text-lg leading-snug">{analysis.bridgeTitle}</h2>
-        <p className={`mt-0.5 text-xs ${mutedCls}`}>{analysis.bridgeSubtitle}</p>
+        <p className={`mt-0.5 text-xs ${mutedCls}`}>{cleanUiCopy(analysis.bridgeSubtitle)}</p>
       </div>
       <VarianceBridgeChart
         steps={analysis.bridgeSteps}
-        currency={effectiveCurrency}
+        currency={bridgeCurrency}
         numberSystem={cockpit.numberSystem}
         accentHex={accentHex}
         positiveHex={positiveHex}
@@ -136,13 +167,14 @@ export function ExecutiveDashboardView({
     >
       <div className="mb-3 min-w-0">
         <h2 className="font-serif text-lg leading-snug">{analysis.horizonTitle}</h2>
-        <p className={`mt-0.5 text-xs ${mutedCls}`}>{analysis.horizonSubtitle}</p>
+        <p className={`mt-0.5 text-xs ${mutedCls}`}>{cleanUiCopy(analysis.horizonSubtitle)}</p>
       </div>
       <HorizonSeriesChart
         series={analysis.horizonSeries}
         primaryLabel={analysis.horizonPrimaryLabel}
         secondaryLabel={analysis.horizonSecondaryLabel}
-        currency={effectiveCurrency}
+        thresholdLabel={analysis.horizonThresholdLabel}
+        currency={horizonCurrency}
         numberSystem={cockpit.numberSystem}
         accentHex={accentHex}
         secondaryHex={positiveHex}
@@ -161,13 +193,13 @@ export function ExecutiveDashboardView({
     >
       <div className="mb-3 min-w-0">
         <h2 className="font-serif text-lg leading-snug">{analysis.paretoTitle}</h2>
-        <p className={`mt-0.5 text-xs ${mutedCls}`}>{analysis.paretoSubtitle}</p>
+        <p className={`mt-0.5 text-xs ${mutedCls}`}>{cleanUiCopy(analysis.paretoSubtitle)}</p>
       </div>
       <ParetoConcentrationChart
         items={analysis.paretoItems}
         primaryLabel={analysis.paretoPrimaryLabel}
         secondaryLabel={analysis.paretoSecondaryLabel}
-        currency={effectiveCurrency}
+        currency={paretoCurrency}
         numberSystem={cockpit.numberSystem}
         accentHex={accentHex}
         warningHex={warningHex}
@@ -267,22 +299,30 @@ export function ExecutiveDashboardView({
       {/* Deterministic Synthesis + Inline Slicers */}
       <section
         style={radiusStyle}
-        className={`flex flex-col xl:flex-row xl:items-center justify-between gap-3 border px-4 py-3 min-w-0 ${cardCls}`}
+        className={`flex flex-col ${
+          stackSlicersBelow ? '' : 'xl:flex-row xl:items-center'
+        } justify-between gap-3 border px-4 py-3 min-w-0 ${cardCls}`}
       >
-        <div className="min-w-0">
+        <div className="min-w-0 flex-1">
           <div className={`font-mono text-[10px] uppercase tracking-[0.06em] ${brassCls}`}>
             Deterministic Driver Synthesis · {analysis.primaryProblem.chapter}
           </div>
           <p className="mt-0.5 text-sm sm:text-base font-semibold leading-snug">
-            {analysis.headlineFinding}
+            {cleanUiCopy(analysis.headlineFinding)}
           </p>
           <p className={`mt-0.5 text-xs leading-relaxed ${mutedCls}`}>
-            {analysis.executiveSummary}
+            {cleanUiCopy(analysis.executiveSummary)}
           </p>
         </div>
 
         {analysis.availableSlicers.length > 0 && (
-          <div className="flex flex-wrap items-center gap-2 shrink-0 xl:border-l xl:border-current/12 xl:pl-3">
+          <div
+            className={`flex flex-wrap items-center gap-x-3 gap-y-2 ${
+              stackSlicersBelow
+                ? 'w-full border-t border-current/12 pt-2.5'
+                : 'shrink-0 xl:border-l xl:border-current/12 xl:pl-3 xl:max-w-[56%]'
+            }`}
+          >
             <span className={`font-mono text-[10px] uppercase tracking-wider ${mutedCls}`}>
               Slice
             </span>
@@ -291,7 +331,7 @@ export function ExecutiveDashboardView({
                 key={slicer.columnName}
                 className="flex items-center gap-1.5 text-xs min-w-0"
               >
-                <span className={`text-[11px] truncate max-w-[100px] ${mutedCls}`}>
+                <span className={`text-[11px] truncate max-w-[110px] ${mutedCls}`}>
                   {slicer.columnName}
                 </span>
                 <select
@@ -324,6 +364,30 @@ export function ExecutiveDashboardView({
         )}
       </section>
 
+      {!anyOverviewVisible && (
+        <section
+          role="status"
+          style={radiusStyle}
+          className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 border border-dashed px-5 py-6 min-w-0 ${cardCls}`}
+        >
+          <div className="space-y-1 min-w-0">
+            <h2 className="font-serif text-lg">All Overview modules are currently hidden</h2>
+            <p className={`text-xs leading-relaxed ${mutedCls}`}>
+              Enable KPI cards, variance bridge, horizon trajectory, Pareto curve, 3D topology,
+              diagnostic drivers, or verification SQL inside Cockpit to display them on this page.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenCockpit}
+            className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border px-3.5 text-xs font-semibold whitespace-nowrap transition-opacity hover:opacity-85 ${insetCls} ${brassCls}`}
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            <span>Configure Modules in Cockpit</span>
+          </button>
+        </section>
+      )}
+
       {/* 4-Column Tabular KPI Strip */}
       {cockpit.showKpiStrip && (
         <section
@@ -339,6 +403,10 @@ export function ExecutiveDashboardView({
                   : kpi.sentiment === 'warning'
                     ? warnCls
                     : mutedCls;
+            const cleanLabel = cleanUiCopy(kpi.label);
+            const cleanDelta = cleanUiCopy(kpi.deltaLabel);
+            const cleanUnit = cleanUiCopy(kpi.unitHint);
+            const cleanFormula = cleanUiCopy(kpi.formulaNote);
 
             return (
               <NoirTiltCard
@@ -347,24 +415,24 @@ export function ExecutiveDashboardView({
                 dark={isDark}
                 maxTilt={1.5}
                 style={radiusStyle}
-                title={kpi.formulaNote}
+                title={cleanFormula}
                 className={`min-w-0 border px-4 py-3.5 flex flex-col justify-between ${cardCls}`}
               >
-                <div className={`truncate text-xs ${mutedCls}`} title={kpi.label}>
-                  {kpi.label}
+                <div className={`truncate text-xs ${mutedCls}`} title={cleanLabel}>
+                  {cleanLabel}
                 </div>
                 <div className="my-1.5 font-mono text-2xl font-semibold tracking-[-0.03em] tabular-nums truncate">
                   {kpi.formattedValue}
                 </div>
                 <div className="space-y-0.5 border-t border-current/10 pt-2 text-xs">
-                  <div className={`font-medium truncate ${sentimentColor}`} title={kpi.deltaLabel}>
-                    {kpi.deltaLabel}
+                  <div className={`font-medium truncate ${sentimentColor}`} title={cleanDelta}>
+                    {cleanDelta}
                   </div>
                   <div
                     className={`font-mono text-[11px] tabular-nums truncate ${mutedCls}`}
-                    title={kpi.unitHint}
+                    title={cleanUnit}
                   >
-                    {kpi.unitHint}
+                    {cleanUnit}
                   </div>
                 </div>
               </NoirTiltCard>

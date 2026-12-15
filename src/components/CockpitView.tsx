@@ -36,6 +36,13 @@ interface CockpitViewProps {
   onExportCsv: () => void;
 }
 
+const ARCHETYPE_OPTIONS: Record<LayoutArchetype, string> = {
+  'bridge-led-executive': 'Bridge-Led Margin Waterfall',
+  'horizon-stress-workbench': 'Horizon & Buffer Trajectory',
+  'concentration-audit-grid': 'Concentration & Diagnostic Grid',
+  'spatial-topology-first': '3D Spatial Topology Lead',
+};
+
 const ACCENT_SWATCHES = [
   { label: 'Archival Brass', hex: '#C8A464' },
   { label: 'Library Bronze', hex: '#8F6A2A' },
@@ -425,7 +432,7 @@ export function CockpitView({
                   className={`mt-1 h-8 w-full rounded-md border px-2.5 ${insetCls}`}
                 >
                   <option value="auto-fingerprint">
-                    Auto (Dataset Fingerprint: {analysis.layoutArchetype})
+                    Auto (Dataset Fingerprint: {ARCHETYPE_OPTIONS[analysis.layoutArchetype] ?? analysis.layoutArchetype})
                   </option>
                   <option value="bridge-led-executive">Bridge-Led Margin Waterfall</option>
                   <option value="horizon-stress-workbench">Horizon &amp; Buffer Trajectory</option>

@@ -43,6 +43,7 @@ export interface XlsxSheetSpec {
 }
 
 const DEFAULT_MAX_UNCOMPRESSED_BYTES = 120 * 1024 * 1024; // 120 MiB ZIP-bomb guard
+const MAX_XLSX_EXPORT_ROWS = 100_000;
 const INVALID_SHEET_CHARS_RE = /[\[\]:*?/\\]/g;
 
 const BUILTIN_DATE_NUMFMT_IDS = new Set([
@@ -146,7 +147,7 @@ function parseDateStyleIndices(stylesXml: string): Set<number> {
   const cellXfsMatch = /<cellXfs\b[^>]*>([\s\S]*?)<\/cellXfs>/i.exec(stylesXml);
   if (!cellXfsMatch) return dateStyleIds;
 
-  const xfRe = /<xf\b([^>]*)(?:\/>|>[\s\S]*?<\/xf>)/gi;
+  const xfRe = /<xf\b([^>]*?)(?:\/>|>[\s\S]*?<\/xf>)/gi;
   let xfIdx = 0;
   while ((m = xfRe.exec(cellXfsMatch[1])) !== null) {
     const numFmtIdStr = getAttr(m[1], "numFmtId");
@@ -189,7 +190,7 @@ function parseSharedStrings(xml: string): string[] {
   const strings: string[] = [];
   if (!xml) return strings;
   const siRe = /<si\b[^>]*>([\s\S]*?)<\/si>/gi;
-  const tRe = /<t\b[^>]*>([\s\S]*?)<\/t>/gi;
+  const tRe = /<t\b([^>]*?)(?:\/>|>([\s\S]*?)<\/t>)/gi;
   let siMatch: RegExpExecArray | null;
   while ((siMatch = siRe.exec(xml)) !== null) {
     const inner = siMatch[1];
@@ -197,7 +198,9 @@ function parseSharedStrings(xml: string): string[] {
     tRe.lastIndex = 0;
     let tMatch: RegExpExecArray | null;
     while ((tMatch = tRe.exec(inner)) !== null) {
-      combined += decodeXmlEntities(tMatch[1]);
+      if (tMatch[2] !== undefined) {
+        combined += decodeXmlEntities(tMatch[2]);
+      }
     }
     strings.push(combined);
   }
@@ -210,13 +213,13 @@ function parseWorksheetRows(
   dateStyleIds: Set<number>,
 ): string[][] {
   const rows: string[][] = [];
-  const rowRe = /<row\b([^>]*)>([\s\S]*?)<\/row>/gi;
-  const cellRe = /<c\b([^>]*)(?:\/>|>([\s\S]*?)<\/c>)/gi;
+  const rowRe = /<row\b([^>]*?)(?:\/>|>([\s\S]*?)<\/row>)/gi;
+  const cellRe = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/gi;
 
   let rowMatch: RegExpExecArray | null;
   while ((rowMatch = rowRe.exec(sheetXml)) !== null) {
     const rowAttrs = rowMatch[1];
-    const rowBody = rowMatch[2];
+    const rowBody = rowMatch[2] ?? "";
     const rowNumAttr = getAttr(rowAttrs, "r");
     const targetRowIdx = rowNumAttr ? Math.max(0, Number(rowNumAttr) - 1) : rows.length;
     while (rows.length < targetRowIdx) {
@@ -240,21 +243,27 @@ function parseWorksheetRows(
 
       let value = "";
       if (cellType === "inlinestr") {
-        const tRe = /<t\b[^>]*>([\s\S]*?)<\/t>/gi;
+        const tRe = /<t\b([^>]*?)(?:\/>|>([\s\S]*?)<\/t>)/gi;
         let tm: RegExpExecArray | null;
         while ((tm = tRe.exec(body)) !== null) {
-          value += decodeXmlEntities(tm[1]);
+          if (tm[2] !== undefined) {
+            value += decodeXmlEntities(tm[2]);
+          }
         }
       } else {
         // Read cached <v> value only; completely ignore any <f> formula node!
         const vMatch = /<v\b[^>]*>([\s\S]*?)<\/v>/i.exec(body);
         const rawVal = vMatch ? decodeXmlEntities(vMatch[1]) : "";
         if (cellType === "s") {
-          const sIdx = Number(rawVal);
-          value =
-            Number.isInteger(sIdx) && sIdx >= 0 && sIdx < sharedStrings.length
-              ? sharedStrings[sIdx]
-              : "";
+          if (rawVal === "") {
+            value = "";
+          } else {
+            const sIdx = Number(rawVal);
+            value =
+              Number.isInteger(sIdx) && sIdx >= 0 && sIdx < sharedStrings.length
+                ? sharedStrings[sIdx]
+                : "";
+          }
         } else if (cellType === "b") {
           value = rawVal === "1" ? "TRUE" : "FALSE";
         } else if (cellType === "str" || cellType === "e") {
@@ -456,22 +465,36 @@ function pickStatusStyleIndex(val: string): number {
   return 2; // standard body
 }
 
-function buildWorksheetXml(spec: XlsxSheetSpec): string {
+function concatUint8Arrays(chunks: Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (let i = 0; i < chunks.length; i += 1) {
+    total += chunks[i].byteLength;
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (let i = 0; i < chunks.length; i += 1) {
+    out.set(chunks[i], offset);
+    offset += chunks[i].byteLength;
+  }
+  return out;
+}
+
+function buildWorksheetBytes(spec: XlsxSheetSpec): Uint8Array {
   const colWidths = spec.headers.map((h) => Math.max(12, Math.min(44, h.length + 4)));
-  const rowXmlParts: string[] = [];
+  const headerChunks: string[] = [];
 
   let currentRow = 1;
   const headerStartRow = spec.title ? 4 : 1;
 
   if (spec.title) {
     const titleSafe = escapeXml(sanitizeTextForSpreadsheet(spec.title));
-    rowXmlParts.push(
+    headerChunks.push(
       `<row r="1" ht="22" customHeight="1"><c r="A1" s="7" t="inlineStr"><is><t xml:space="preserve">${titleSafe}</t></is></c></row>`,
     );
     const subSafe = escapeXml(
       sanitizeTextForSpreadsheet(spec.subtitle || COLUMNFOLIO_EXPORT_FOOTER),
     );
-    rowXmlParts.push(
+    headerChunks.push(
       `<row r="2"><c r="A2" s="8" t="inlineStr"><is><t xml:space="preserve">${subSafe}</t></is></c></row>`,
     );
     currentRow = 4;
@@ -485,11 +508,16 @@ function buildWorksheetXml(spec: XlsxSheetSpec): string {
       return `<c r="${ref}" s="1" t="inlineStr"><is><t xml:space="preserve">${safe}</t></is></c>`;
     })
     .join("");
-  rowXmlParts.push(`<row r="${currentRow}" ht="22" customHeight="1">${hdrCells}</row>`);
+  headerChunks.push(`<row r="${currentRow}" ht="22" customHeight="1">${hdrCells}</row>`);
   currentRow += 1;
 
-  // Body rows (numbers as <v> or CWE-1236 inlineStr, ZERO <f> formula tags)
-  for (const row of spec.rows) {
+  // Stream body rows in 2,000-row UTF-8 byte chunks so large sheets never hit V8 max string length
+  const byteChunks: Uint8Array[] = [];
+  const ROW_BATCH = 2000;
+  let batchRows: string[] = [];
+
+  for (let rIdx = 0; rIdx < spec.rows.length; rIdx += 1) {
+    const row = spec.rows[rIdx];
     const cellXml: string[] = [];
     for (let ci = 0; ci < spec.headers.length; ci += 1) {
       const val = row[ci];
@@ -515,16 +543,24 @@ function buildWorksheetXml(spec: XlsxSheetSpec): string {
         );
       }
     }
-    rowXmlParts.push(`<row r="${currentRow}">${cellXml.join("")}</row>`);
+    batchRows.push(`<row r="${currentRow}">${cellXml.join("")}</row>`);
     currentRow += 1;
+
+    if (batchRows.length >= ROW_BATCH) {
+      byteChunks.push(strToU8(batchRows.join("")));
+      batchRows = [];
+    }
   }
 
   if (spec.includeFooter !== false) {
     const footerRow = currentRow + 1;
     const footerSafe = escapeXml(COLUMNFOLIO_EXPORT_FOOTER);
-    rowXmlParts.push(
+    batchRows.push(
       `<row r="${footerRow}"><c r="A${footerRow}" s="8" t="inlineStr"><is><t xml:space="preserve">${footerSafe}</t></is></c></row>`,
     );
+  }
+  if (batchRows.length > 0) {
+    byteChunks.push(strToU8(batchRows.join("")));
   }
 
   const colsXml = colWidths
@@ -535,14 +571,19 @@ function buildWorksheetXml(spec: XlsxSheetSpec): string {
     .join("");
 
   const freezeTopCell = `A${headerStartRow + 1}`;
-  return [
-    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
-    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">',
-    `<sheetViews><sheetView workbookViewId="0" showGridLines="0"><pane ySplit="${headerStartRow}" topLeftCell="${freezeTopCell}" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>`,
-    `<cols>${colsXml}</cols>`,
-    `<sheetData>${rowXmlParts.join("")}</sheetData>`,
-    "</worksheet>",
-  ].join("");
+  const colsSection = colsXml ? `<cols>${colsXml}</cols>` : "";
+  const prefixBytes = strToU8(
+    [
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+      '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">',
+      `<sheetViews><sheetView workbookViewId="0" showGridLines="0"><pane ySplit="${headerStartRow}" topLeftCell="${freezeTopCell}" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>`,
+      colsSection,
+      `<sheetData>${headerChunks.join("")}`,
+    ].join(""),
+  );
+  const suffixBytes = strToU8("</sheetData></worksheet>");
+
+  return concatUint8Arrays([prefixBytes, ...byteChunks, suffixBytes]);
 }
 
 const STYLES_XML = [
@@ -582,6 +623,9 @@ const STYLES_XML = [
   '<xf numFmtId="0" fontId="5" fillId="0" borderId="0" xfId="0" applyFont="1"/>',
   '<xf numFmtId="0" fontId="6" fillId="0" borderId="0" xfId="0" applyFont="1"/>',
   "</cellXfs>",
+  '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>',
+  '<dxfs count="0"/>',
+  '<tableStyles count="0" defaultTableStyle="TableStyleMedium2" defaultPivotStyle="PivotStyleLight16"/>',
   "</styleSheet>",
 ].join("");
 
@@ -667,9 +711,7 @@ export function writeMacroFreeXlsx(sheets: XlsxSheetSpec[]): Uint8Array {
   zipFiles["xl/styles.xml"] = strToU8(STYLES_XML);
 
   normalizedSheets.forEach((spec, idx) => {
-    zipFiles[`xl/worksheets/sheet${idx + 1}.xml`] = strToU8(
-      buildWorksheetXml(spec),
-    );
+    zipFiles[`xl/worksheets/sheet${idx + 1}.xml`] = buildWorksheetBytes(spec);
   });
 
   return zipSync(zipFiles, { level: 6 });
@@ -684,22 +726,37 @@ export function buildDatasetWorkbookBytes(
   profile: DatasetProfile,
   analysis: DeterministicAnalysis,
 ): Uint8Array {
-  const numericBodyRows: Array<Array<string | number>> = dataset.rows.map((row) =>
-    row.map((cell, ci) => {
+  const exportRowLimit = Math.min(dataset.rows.length, MAX_XLSX_EXPORT_ROWS);
+  const wasCapped = dataset.rows.length > MAX_XLSX_EXPORT_ROWS;
+  const numericBodyRows: Array<Array<string | number>> = new Array(exportRowLimit);
+  for (let r = 0; r < exportRowLimit; r += 1) {
+    const row = dataset.rows[r];
+    numericBodyRows[r] = row.map((cell, ci) => {
       const col = profile.columns[ci];
       if (!col || col.storageCode === "K" || !col.isNumeric) {
         return cell;
       }
       const trimmed = cell.trim();
-      if (/^[+-]?\d+(?:\.\d+)?$/.test(trimmed)) {
+      if (/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)) {
         const n = Number(trimmed);
         return Number.isFinite(n) ? n : cell;
       }
       return cell;
-    }),
-  );
+    });
+  }
 
   const summaryRows: Array<Array<string | number>> = [
+    ...(wasCapped
+      ? [
+          [
+            "Export Scope",
+            "Ledger Data Row Window",
+            `${exportRowLimit.toLocaleString()} of ${dataset.rows.length.toLocaleString()} rows`,
+            "Capped for .xlsx Limits",
+            "Exported top 100,000 rows to respect browser & Excel limits; use CSV export for full >100k row dumps.",
+          ],
+        ]
+      : []),
     ...analysis.kpis.map((k) => [
       "KPI",
       k.label,

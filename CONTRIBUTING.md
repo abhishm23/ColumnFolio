@@ -5,7 +5,7 @@ Thanks for helping improve ColumnFolio! Whether you use the workbench for tabula
 ## Two Ways to Suggest Improvements
 
 1. **Email directly (no GitHub account needed):** Send your suggestion, bug report, or sample dataset edge case to **[rulefolio@proton.me](mailto:rulefolio@proton.me)**.
-2. **Open a GitHub Issue or Pull Request:** Share clear reproduction steps, expected vs. actual behavior, and viewport/theme details.
+2. **Open a GitHub Issue or Pull Request:** Share clear reproduction steps, expected vs. actual behavior, and viewport/theme details (see [.github/SUPPORT.md](./.github/SUPPORT.md) and our `.github/ISSUE_TEMPLATE/` forms).
 
 ## Core Project Principles
 

@@ -1,12 +1,28 @@
 import { useState } from 'react';
 import { formatMetricValue } from '../engine/formatters';
-import { ColumnProfile, DatasetProfile, StorageCode } from '../engine/types';
+import {
+  ColumnProfile,
+  CurrencyDetected,
+  DatasetProfile,
+  NumberFormatSystem,
+  StorageCode,
+} from '../engine/types';
 import { NoirTiltCard } from './ArchivalMotion';
 
 interface SchemaAtlasViewProps {
   profile: DatasetProfile;
   darkMode?: boolean;
+  numberSystem?: NumberFormatSystem;
+  currencyOverride?: 'AUTO' | CurrencyDetected;
 }
+
+const AGGREGATION_RULE_LABELS: Record<ColumnProfile['aggregationRule'], string> = {
+  SUM: 'Sum',
+  LAST_SNAPSHOT: 'Latest Snapshot',
+  WEIGHTED_MEAN: 'Weighted Mean',
+  COUNT_DISTINCT: 'Count Distinct',
+  GROUP_BY: 'Group By',
+};
 
 const STORAGE_CODE_LEGEND: { code: StorageCode; label: string; rule: string }[] = [
   { code: 'K', label: 'Entity / Foreign Key', rule: 'Preserve leading zeros; count distinct only' },
@@ -20,7 +36,12 @@ const STORAGE_CODE_LEGEND: { code: StorageCode; label: string; rule: string }[] 
   { code: 'B', label: 'Binary Control Flag', rule: '0/1 compliance, verification, or match state' },
 ];
 
-export function SchemaAtlasView({ profile, darkMode = true }: SchemaAtlasViewProps) {
+export function SchemaAtlasView({
+  profile,
+  darkMode = true,
+  numberSystem = 'indian-lakh-crore',
+  currencyOverride = 'AUTO',
+}: SchemaAtlasViewProps) {
   const [selectedColIdx, setSelectedColIdx] = useState<number>(0);
   const [roleFilter, setRoleFilter] = useState<string>('ALL');
 
@@ -30,10 +51,13 @@ export function SchemaAtlasView({ profile, darkMode = true }: SchemaAtlasViewPro
       : profile.columns.filter((c) => c.storageCode === roleFilter);
 
   const selectedCol: ColumnProfile = profile.columns[selectedColIdx] ?? profile.columns[0];
+  const effectiveCurrency =
+    currencyOverride !== 'AUTO' ? currencyOverride : profile.detectedCurrency;
 
   const fmtCol = (col: ColumnProfile, v: number) =>
     formatMetricValue(v, {
-      currency: col.storageCode === 'M' ? profile.detectedCurrency : 'NONE',
+      currency: col.storageCode === 'M' ? effectiveCurrency : 'NONE',
+      system: numberSystem,
       isRatio: col.storageCode === 'R' && col.numericBehavior === 'Percentage / Basis Points / Ratio',
       compact: true,
     });
@@ -172,7 +196,7 @@ export function SchemaAtlasView({ profile, darkMode = true }: SchemaAtlasViewPro
                         <span className={mutedCls}>({Math.round(col.uniquenessRatio * 100)}%)</span>
                       </td>
                       <td className="py-2 px-2.5 text-right font-mono whitespace-nowrap">
-                        {col.aggregationRule}
+                        {AGGREGATION_RULE_LABELS[col.aggregationRule] ?? col.aggregationRule}
                       </td>
                     </tr>
                   );
@@ -267,7 +291,12 @@ export function SchemaAtlasView({ profile, darkMode = true }: SchemaAtlasViewPro
                     <div className="text-xs font-semibold mb-2">Value Distribution Histogram</div>
                     <div className="flex items-end gap-1 h-24 pt-2">
                       {(() => {
-                        const maxBin = Math.max(1, ...selectedCol.histogram.map((b) => b.count));
+                        let maxBin = 1;
+                        for (let i = 0; i < selectedCol.histogram.length; i++) {
+                          if (selectedCol.histogram[i].count > maxBin) {
+                            maxBin = selectedCol.histogram[i].count;
+                          }
+                        }
                         return selectedCol.histogram.map((bin, idx) => {
                           const hPct = Math.max(6, (bin.count / maxBin) * 100);
                           return (

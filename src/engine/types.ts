@@ -105,6 +105,10 @@ export interface ParsedDataset {
   numericColumnsCache: Map<number, Float64Array>;
   parseTimeMs: number;
   byteSize: number;
+  sheetNames?: string[];
+  activeSheetName?: string;
+  originalRowCount?: number;
+  isTruncatedPreview?: boolean;
 }
 
 export interface DatasetProfile {
@@ -237,17 +241,20 @@ export interface DeterministicAnalysis {
   kpis: KpiCardSpec[];
   bridgeTitle: string;
   bridgeSubtitle: string;
+  bridgeCurrency?: CurrencyDetected;
   bridgeSteps: BridgeStep[];
   horizonTitle: string;
   horizonSubtitle: string;
   horizonPrimaryLabel: string;
   horizonSecondaryLabel: string;
   horizonThresholdLabel?: string;
+  horizonCurrency?: CurrencyDetected;
   horizonSeries: SeriesPoint[];
   paretoTitle: string;
   paretoSubtitle: string;
   paretoPrimaryLabel: string;
   paretoSecondaryLabel: string;
+  paretoCurrency?: CurrencyDetected;
   paretoItems: ParetoItem[];
   spatial3D: Spatial3DSpec;
   hypotheses: HypothesisVerdict[];

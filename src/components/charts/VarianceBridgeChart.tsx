@@ -79,23 +79,32 @@ export function VarianceBridgeChart({
 
   const paddingSpan = Math.max(1e-6, (maxVal - minVal) * 0.14);
   const domainMin = minVal < 0 ? minVal - paddingSpan * 0.5 : 0;
-  const domainMax = maxVal > 0 ? maxVal + paddingSpan : 1;
+  const domainMax = maxVal > 0 ? maxVal + paddingSpan : minVal < 0 ? 0 : 1;
   const span = Math.max(1e-6, domainMax - domainMin);
 
   const yOf = (val: number) => padT + (1 - (val - domainMin) / span) * plotH;
   const stepWidth = plotW / computed.length;
   const barWidth = Math.min(48, Math.max(16, stepWidth * 0.58));
 
-  const ticks = [0, 0.25, 0.5, 0.75, 1].map((t) => domainMin + t * span);
+  const ticks = [0, 0.25, 0.5, 0.75, 1].map((t) => {
+    const raw = domainMin + t * span;
+    return Math.abs(raw) < 1e-6 ? 0 : raw;
+  });
   const fmt = (v: number, signed = false) =>
-    formatMetricValue(v, { currency, system: numberSystem, compact: true, signed });
+    formatMetricValue(Math.abs(v) < 1e-6 ? 0 : v, {
+      currency,
+      system: numberSystem,
+      compact: true,
+      signed,
+    });
 
   const activeIdx =
     hoverIdx !== null ? hoverIdx : pinnedIdx !== null && pinnedIdx < computed.length ? pinnedIdx : null;
   const activeItem = activeIdx !== null ? computed[activeIdx] : null;
   const denseSteps = computed.length > 7;
-  const labelStride = Math.max(1, Math.ceil(computed.length / 7));
-  const maxChars = denseSteps ? 9 : 13;
+  const labelStride = Math.max(1, Math.ceil(computed.length / 6));
+  const labelSlotW = stepWidth * (denseSteps ? labelStride : 1);
+  const maxChars = Math.max(5, Math.min(12, Math.floor((labelSlotW - 10) / 6.2)));
 
   return (
     <div className="relative min-w-0">
